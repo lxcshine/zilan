@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { MAX_FILE_SIZE_MB } from '@/utils'
 const { t } = useI18n()
 
 const props = defineProps<{ kbId?: string }>()
@@ -38,8 +39,8 @@ const onFilesChosen = (event: Event) => {
                 stroke-linejoin="round" />
         </svg>
         <span class="empty-txt">{{ t('knowledgeBase.emptyKnowledgeDragDrop') }}</span>
-        <span class="empty-type-txt">{{ t('knowledgeBase.pdfDocFormat') }}</span>
-        <span class="empty-type-txt">{{ t('knowledgeBase.textMarkdownFormat') }}</span>
+        <span class="empty-type-txt">{{ t('knowledgeBase.pdfDocFormat', { size: MAX_FILE_SIZE_MB }) }}</span>
+        <span class="empty-type-txt">{{ t('knowledgeBase.textMarkdownFormat', { size: MAX_FILE_SIZE_MB }) }}</span>
     </div>
 </template>
 <style scoped lang="less">

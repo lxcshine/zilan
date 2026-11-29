@@ -87,7 +87,7 @@ services:
       context: ./frontend
     container_name: zilan-frontend
     environment:
-      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-35}
       # 前端容器的 nginx 把 /api 转给 app；edge 已直连 app 处理 API，
       # 这里保留配置以兼容直接访问前端容器的场景。
       - APP_HOST=app
@@ -126,7 +126,11 @@ services:
       - WEKNORA_LANGUAGE=${WEKNORA_LANGUAGE:-}
       - AUTO_MIGRATE=true
       - AUTO_RECOVER_DIRTY=true
-      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      # 上传大小上限。对外策略上限是 MAX_FILE_SIZE_MB（前端校验 + nginx），
+      # app 侧多留 1MB 作为 docreader gRPC 消息封装开销的余量：gRPC 单条消息
+      # 在文件字节之外还有 proto 头，若两者相等，恰好顶到上限的文件会在
+      # 传输层被误杀（表现为"上传成功但解析失败"）。
+      - MAX_FILE_SIZE_MB=${APP_MAX_FILE_SIZE_MB:-36}
       - FRONTEND_BASE_URL=${FRONTEND_BASE_URL:-}
       - APP_EXTERNAL_URL=${APP_EXTERNAL_URL:-}
 
@@ -317,12 +321,14 @@ services:
       - TZ=${TZ:-Asia/Shanghai}
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - DOCREADER_IMAGE_OUTPUT_DIR=/tmp/docreader
-      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-35}
       - SSRF_WHITELIST=${SSRF_WHITELIST:-}
       - GRPC_TLS_ENABLED=false
       - GRPC_AUTH_TOKEN=${GRPC_AUTH_TOKEN:-}
       - DOCREADER_GRPC_MAX_WORKERS=${DOCREADER_GRPC_MAX_WORKERS:-4}
-      - DOCREADER_GRPC_MAX_FILE_SIZE_MB=${DOCREADER_GRPC_MAX_FILE_SIZE_MB:-${MAX_FILE_SIZE_MB:-50}}
+      # 接收端上限比策略上限宽 15MB：解析大文件时 Python 侧还会附带页面图像，
+      # 不是单纯的「文件字节」；收紧到等于策略值会导致边界文件解析失败。
+      - DOCREADER_GRPC_MAX_FILE_SIZE_MB=${DOCREADER_GRPC_MAX_FILE_SIZE_MB:-50}
       - DOCREADER_GRPC_PORT=50051
       - DOCREADER_MARKITDOWN_MAX_WORKERS=${DOCREADER_MARKITDOWN_MAX_WORKERS:-1}
       - DOCREADER_EXTERNAL_HTTP_PROXY=${DOCREADER_EXTERNAL_HTTP_PROXY:-}

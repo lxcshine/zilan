@@ -6,7 +6,7 @@ import (
 )
 
 // GetMaxFileSize returns the maximum file upload size in bytes.
-// Default is 50MB, can be configured via MAX_FILE_SIZE_MB environment variable.
+// Default is 35MB, can be configured via MAX_FILE_SIZE_MB environment variable.
 //
 // MAX_FILE_SIZE_MB is intentionally a deploy-time-only knob (NOT a
 // runtime system_setting). The effective upload limit is gated by
@@ -27,7 +27,7 @@ func GetMaxFileSize() int64 {
 			return size * 1024 * 1024
 		}
 	}
-	return 50 * 1024 * 1024 // default 50MB
+	return 35 * 1024 * 1024 // default 35MB
 }
 
 // GetMaxFileSizeMB returns the maximum file upload size in MB. Same
@@ -38,5 +38,5 @@ func GetMaxFileSizeMB() int64 {
 			return size
 		}
 	}
-	return 50 // default 50MB
+	return 35 // default 35MB
 }

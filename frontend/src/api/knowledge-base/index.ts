@@ -313,12 +313,17 @@ export function batchDeleteKnowledge(kbId: string, ids: string[]) {
   return post(`/api/v1/knowledge/batch-delete`, { kb_id: kbId, ids });
 }
 
-export function downKnowledgeDetails(id: string) {
-  return getDown(`/api/v1/knowledge/${id}/download`);
+export function downKnowledgeDetails(id: string, onProgress?: (progressEvent: any) => void) {
+  return getDown(`/api/v1/knowledge/${id}/download`, onProgress ? { onDownloadProgress: onProgress } : {});
 }
 
-export function previewKnowledgeFile(id: string) {
-  return getDown(`/api/v1/knowledge/${id}/preview`);
+/**
+ * 预览原始文件（PDF/图片/Office 等）。
+ * @param onProgress 下载进度回调——大文件在低带宽链路上可能耗时数分钟，
+ *   必须让界面能显示"正在加载 x%"，否则用户会以为页面卡死。
+ */
+export function previewKnowledgeFile(id: string, onProgress?: (progressEvent: any) => void) {
+  return getDown(`/api/v1/knowledge/${id}/preview`, onProgress ? { onDownloadProgress: onProgress } : {});
 }
 
 /** @param idsQueryString - query string with ids (e.g. ids=xxx&ids=yyy) */

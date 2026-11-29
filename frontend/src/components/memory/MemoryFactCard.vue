@@ -10,6 +10,23 @@
       </span>
       <span class="memory-content" :title="fact.content">{{ fact.content }}</span>
       <span class="memory-card-actions">
+        <!-- pending：系统推断的记忆需用户确认后才注入对话（FR-02 确认门控） -->
+        <template v-if="fact.status === 'pending'">
+          <t-tooltip :content="t('memory.confirm.action')" placement="top">
+            <t-button theme="success" variant="text" shape="square" size="small" @click.stop="emit('confirm', fact)">
+              <template #icon>
+                <t-icon name="check" size="15px" />
+              </template>
+            </t-button>
+          </t-tooltip>
+          <t-tooltip :content="t('memory.confirm.rejectAction')" placement="top">
+            <t-button variant="text" shape="square" size="small" @click.stop="emit('reject', fact)">
+              <template #icon>
+                <t-icon name="close" size="15px" />
+              </template>
+            </t-button>
+          </t-tooltip>
+        </template>
         <t-tooltip :content="t('memory.edit.title')" placement="top">
           <t-button variant="text" shape="square" size="small" @click.stop="emit('edit', fact)">
             <template #icon>
@@ -38,6 +55,10 @@
     </div>
 
     <div class="memory-card-meta">
+      <span v-if="fact.status === 'pending'" class="memory-pending-chip">
+        <t-icon name="time" size="12px" />
+        {{ t('memory.status.pending') }}
+      </span>
       <span v-if="fact.status === 'done'" class="memory-done-chip">
         <t-icon name="check" size="12px" />
         {{ t('memory.status.done') }}
@@ -99,6 +120,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'edit', fact: MemoryFact): void
   (e: 'delete', fact: MemoryFact): void
+  (e: 'confirm', fact: MemoryFact): void
+  (e: 'reject', fact: MemoryFact): void
 }>()
 
 const { t } = useI18n()
@@ -258,6 +281,17 @@ function relativeTime(dateStr?: string): string {
   border-radius: 999px;
   background: var(--td-success-color-1);
   color: var(--td-success-color-6);
+}
+
+// 待确认：橙色提示，与"生效中"的常规全白卡片区分开
+.memory-pending-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--td-warning-color-1);
+  color: var(--td-warning-color-6);
 }
 
 .memory-resident-chip {

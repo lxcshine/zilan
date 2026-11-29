@@ -193,9 +193,19 @@ export default {
     },
     status: {
       active: 'Active',
+      pending: 'Pending confirmation',
       done: 'Done',
       archived: 'Archived',
       all: 'All statuses',
+    },
+    pendingBanner: '{count} memories are awaiting your confirmation. They will only be recalled in chats after you confirm them.',
+    pendingView: 'Review',
+    confirm: {
+      action: 'Accept',
+      rejectAction: 'Ignore',
+      success: 'Accepted. It will take effect in upcoming conversations.',
+      rejected: 'Memory ignored',
+      failed: 'Operation failed. Please try again later.',
     },
     card: {
       importance: 'Importance',
@@ -675,6 +685,9 @@ export default {
     uploadPartialSuccess: 'Upload completed: {success} succeeded, {fail} failed',
     uploadAllFailed: 'All files failed to upload',
     uploadingFolder: 'Uploading {total} files from folder...',
+    uploadingTitle: 'Uploading document',
+    uploadEta: '{eta} remaining',
+    uploadKeepOpen: 'Please keep this page open',
     uploadingValidFiles: 'Uploading {valid}/{total} valid files...',
     noValidFiles: 'No valid files',
     noValidFilesInFolder: 'All {total} files in folder are unsupported',
@@ -893,8 +906,8 @@ export default {
     deleteFailedKb: 'Delete failed',
     noDescription: 'No description',
     emptyKnowledgeDragDrop: 'Knowledge is empty, drag and drop to upload',
-    pdfDocFormat: 'pdf, doc format files, max 10M',
-    textMarkdownFormat: 'text, markdown format files, max 200K',
+    pdfDocFormat: 'Common document formats (pdf, doc, etc.), max {size}MB each',
+    textMarkdownFormat: 'text, markdown format files, max {size}MB each',
     dragFileNotText: 'Please drag files instead of text or links',
     searchPlaceholder: 'Search knowledge bases...',
     docSearchPlaceholder: 'Search document names...',
@@ -4564,6 +4577,8 @@ export default {
     tokenRefreshFailed: 'Token refresh failed',
     pleaseRelogin: 'Please log in again',
     fileSizeExceeded: 'File size cannot exceed {size}MB!',
+    uploadTimeout: 'Upload timed out. Please check your network and try again (large files may take longer)',
+    requestTimeout: 'Request timed out. Please try again later',
     unsupportedFileType: 'Unsupported file type!',
     invalidFileType: 'Invalid file type!',
     invalidImageLink: 'Invalid image link',
@@ -4658,6 +4673,7 @@ export default {
       baseUrlPlaceholderVllm: 'e.g. http://localhost:11434/v1',
       baseUrlPlaceholderAsr: 'e.g. https://api.openai.com/v1',
       apiKeyOptional: 'API Key (optional)',
+      apiKeyLabel: 'API Key',
       apiKeyPlaceholder: 'Enter API Key',
       lkeap: {
         secretIdLabel: 'SecretId',
@@ -4745,7 +4761,8 @@ export default {
         modelNameMax: 'Model name cannot exceed 100 characters',
         baseUrlRequired: 'Please enter the Base URL',
         baseUrlEmpty: 'Base URL cannot be empty',
-        baseUrlInvalid: 'Invalid Base URL, please enter a valid URL'
+        baseUrlInvalid: 'Invalid Base URL, please enter a valid URL',
+        apiKeyRequired: 'Please enter the API Key'
       },
       // Provider related translations
       providerLabel: 'Provider',
@@ -5854,6 +5871,9 @@ export default {
   preview: {
     tab: 'Preview',
     loading: 'Loading document preview...',
+    loadingPercent: 'Loading file {percent}%',
+    loadingBytes: 'Loading file — {size} downloaded',
+    loadingHint: 'Large file or slow network — please keep this page open',
     loadFailed: 'Failed to load document preview',
     retry: 'Retry',
     unsupported: 'This file type does not support online preview',

@@ -123,6 +123,16 @@ instance.interceptors.response.use(
     const originalRequest = error.config;
     
     if (!error.response) {
+      // 请求被 axios 超时掐断（ECONNABORTED / ETIMEDOUT）：
+      // 只有真正的上传请求才提示"上传超时"；预览/下载等普通请求给通用超时文案，
+      // 否则用户点「预览」也会看到"上传超时"，与操作完全对不上。
+      if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
+        const isUpload = Boolean(originalRequest?._isUpload);
+        return Promise.reject({
+          message: isUpload ? t('error.uploadTimeout') : t('error.requestTimeout'),
+          timeout: true,
+        });
+      }
       return Promise.reject({ message: t('error.networkError') });
     }
     
@@ -250,9 +260,18 @@ export function get<T = any>(url: string, config?: any): Promise<T> {
   return instance.get<T>(url, config) as unknown as Promise<T>;
 }
 
-export async function getDown(url: string): Promise<Blob> {
+/**
+ * 以 Blob 方式下载文件（预览/导出）。
+ *
+ * 不能用实例默认的 30s 超时：服务器公网出口带宽有限（实测约 3 Mbps），
+ * 几十 MB 的文档需要数分钟，30s 必然被掐断，表现为"预览失败/上传超时"。
+ * 这里统一放宽到 10 分钟，并支持调用方传入 onDownloadProgress 显示进度。
+ */
+export async function getDown(url: string, config: any = {}): Promise<Blob> {
   const res = await instance.get<Blob>(url, {
     responseType: "blob",
+    timeout: 600000,
+    ...config,
   }) as unknown as Blob;
   return res
 }
@@ -265,6 +284,11 @@ export function postUpload(
 ): Promise<any> {
   return instance.post(url, data, {
     ...config,
+    // 大文件上传（最高 35MB）在慢速上行链路可能耗时数分钟，
+    // 不受实例默认 30s 超时约束：上传请求单独放宽到 10 分钟。
+    timeout: 600000,
+    // 标记为上传：响应拦截器据此区分"上传超时"与普通"请求超时"文案
+    _isUpload: true,
     headers: {
       "Content-Type": "multipart/form-data",
       "X-Request-ID": `${generateRandomString(12)}`,

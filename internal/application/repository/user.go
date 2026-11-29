@@ -36,8 +36,20 @@ func (r *userRepository) CreateUser(ctx context.Context, user *types.User) error
 	// PostgreSQL FK and loses the distinction between "not provisioned yet"
 	// and a real tenant. Omitting the column stores SQL NULL; reads hydrate it
 	// back as zero, the domain sentinel used by tenantless auth flows.
+	//
+	// phone 同理：邮箱注册用户没有手机号。若把 Go 零值 "" 写入 varchar 列，
+	// 第二个邮箱注册用户就会撞上 idx_users_phone 唯一约束（PG 只在 NULL
+	// 上允许多行重复，空串不算 NULL），表现为「只有第一个邮箱账号能注册」。
+	// 这里直接省略该列，落库为 NULL。
+	omits := make([]string, 0, 2)
 	if user != nil && user.TenantID == 0 {
-		return r.db.WithContext(ctx).Omit("tenant_id").Create(user).Error
+		omits = append(omits, "tenant_id")
+	}
+	if user != nil && user.Phone == "" {
+		omits = append(omits, "phone")
+	}
+	if len(omits) > 0 {
+		return r.db.WithContext(ctx).Omit(omits...).Create(user).Error
 	}
 	return r.db.WithContext(ctx).Create(user).Error
 }

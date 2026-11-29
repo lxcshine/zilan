@@ -1,7 +1,7 @@
 // 我的记忆 — 用户级长期记忆管理 API。
 // 后端契约见 internal/handler/memory.go 与 internal/types/memory.go：
 // 所有操作按调用用户的 (tenant, user) 隔离，前端无需也无法跨用户访问。
-import { get, put, del } from '@/utils/request'
+import { get, put, post, del } from '@/utils/request'
 
 /** 记忆分类：画像 / 事实 / 偏好 / 待办 / 反馈 / 风格指令(soul) / 助手技巧(skill) */
 export type MemoryCategory =
@@ -13,8 +13,15 @@ export type MemoryCategory =
   | 'soul'
   | 'skill'
 
-/** 记忆状态：生效中 / 已完成（todo）/ 已归档 */
-export type MemoryStatus = 'active' | 'done' | 'archived'
+/**
+ * 记忆状态（镜像后端 internal/types/memory.go）：
+ * - active     生效中（注入 prompt）
+ * - pending    系统推断但未经用户确认（FR-02 确认门控，永不注入 prompt）
+ * - done       todo 已完成
+ * - archived   已归档
+ * - superseded 已被新值取代（FR-03，保留审计但不注入）
+ */
+export type MemoryStatus = 'active' | 'pending' | 'done' | 'archived' | 'superseded'
 
 /**
  * 常驻注入类别（P0-3）：soul 风格指令 / profile 画像 / preference 偏好 / skill 技巧
@@ -53,7 +60,7 @@ export interface MemoryFact {
 
 export interface MemoryFactListParams {
   category?: MemoryCategory | ''
-  status?: 'active' | 'done' | 'archived' | 'all' | ''
+  status?: MemoryStatus | 'all' | ''
   keyword?: string
   page?: number
   page_size?: number
@@ -68,7 +75,10 @@ export interface MemoryFactListData {
 
 export interface MemoryStatusData {
   enabled: boolean
+  /** 生效中的记忆数（后端既有口径：仅 active） */
   fact_count: number
+  /** 待用户确认的抽取记忆数（pending，不注入对话） */
+  pending_count?: number
 }
 
 /** 记忆功能状态（开关 + 总条数） */
@@ -114,6 +124,19 @@ export async function updateMemoryFact(id: string, body: UpdateMemoryFactBody): 
 /** 删除一条记忆（软删除，召回立即失效） */
 export async function deleteMemoryFact(id: string): Promise<void> {
   await del(`/api/v1/memory/facts/${id}`)
+}
+
+/**
+ * 确认一条系统推断的记忆（pending → active，FR-02 确认门控）。
+ * 确认后该记忆才会被注入后续对话的 prompt。
+ */
+export async function confirmMemoryFact(id: string): Promise<void> {
+  await post(`/api/v1/memory/facts/${id}/confirm`)
+}
+
+/** 拒绝一条系统推断的记忆（pending → archived，不再提示也不会被召回） */
+export async function rejectMemoryFact(id: string): Promise<void> {
+  await post(`/api/v1/memory/facts/${id}/reject`)
 }
 
 /** 清空全部记忆（GDPR 遗忘权；同时清除会话滚动摘要，不可恢复） */

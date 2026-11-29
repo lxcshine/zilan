@@ -221,6 +221,43 @@ const confirmDangerAction = (): void => {
 <style scoped lang="less">
 .submenu_item {
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  // 会话行整体可点击：必须是手形光标，避免落到文本的 I 形光标上
+  cursor: pointer;
+  user-select: none;
+}
+
+// 标题容器：占满剩余宽度，二者共同保证长标题可被省略号截断而不是换行
+.submenu_title {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+}
+
+.submenu_title-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--td-text-color-primary);
+  font-size: 13px;
+  line-height: 20px;
+  // 单行 + 省略号：会话标题可能是一整段提问，绝不能撑成多行
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.submenu_pin_icon {
+  flex: 0 0 auto;
+  color: var(--td-brand-color);
+  font-size: 13px;
 }
 
 .session-row-menu-wrap {

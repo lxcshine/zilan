@@ -37,6 +37,7 @@ import {
   getKnowledgeDetails,
 } from "@/api/knowledge-base/index";
 import { knowledgeSpansPayloadHasTrace } from '@/utils/knowledgeTrace';
+import { formatFileSize } from '@/utils/files';
 import FAQEntryManager from './components/FAQEntryManager.vue';
 import DocumentListView from './components/DocumentListView.vue';
 import DocumentCardView from './components/DocumentCardView.vue';
@@ -64,6 +65,61 @@ const kbId = computed(() => (route.params as any).kbId as string || '');
 const kbInfo = ref<any>(null);
 const uploadSourceRef = ref<InstanceType<typeof KbUploadSourceDropdown> | null>(null);
 const uploading = ref(false);
+// 上传进度面板：大文件（最高 35MB）在慢速链路上耗时数分钟，必须给出可见、
+// 可量化的反馈（百分比 / 已传字节 / 实时速度 / 剩余时间），否则表现为"卡死"。
+const uploadProgress = reactive({
+  visible: false,
+  percent: 0,
+  fileName: '',
+  current: 0,
+  total: 0,
+  bytesLoaded: 0,
+  bytesTotal: 0,
+  speedBps: 0,
+  finished: false,
+});
+
+// 速度用指数平滑，避免逐包回调造成的数字抖动
+let uploadSpeedSmooth = 0;
+let uploadLastLoaded = 0;
+let uploadLastTs = 0;
+
+function resetUploadSpeed() {
+  uploadSpeedSmooth = 0;
+  uploadLastLoaded = 0;
+  uploadLastTs = 0;
+}
+
+function handleUploadProgress(progressEvent: any) {
+  const loaded = Number(progressEvent?.loaded ?? 0);
+  const total = Number(progressEvent?.total ?? 0);
+  uploadProgress.bytesLoaded = loaded;
+  uploadProgress.bytesTotal = total;
+  uploadProgress.percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (uploadLastTs > 0 && now > uploadLastTs && loaded >= uploadLastLoaded) {
+    const instant = ((loaded - uploadLastLoaded) * 1000) / (now - uploadLastTs);
+    uploadSpeedSmooth = uploadSpeedSmooth > 0 ? uploadSpeedSmooth * 0.7 + instant * 0.3 : instant;
+    uploadProgress.speedBps = Math.max(0, uploadSpeedSmooth);
+  }
+  uploadLastLoaded = loaded;
+  uploadLastTs = now;
+}
+
+const uploadEtaText = computed(() => {
+  const remain = uploadProgress.bytesTotal - uploadProgress.bytesLoaded;
+  if (remain <= 0 || uploadProgress.speedBps <= 0) return '';
+  const seconds = Math.ceil(remain / uploadProgress.speedBps);
+  if (seconds >= 3600) return `${Math.ceil(seconds / 3600)}h`;
+  if (seconds >= 60) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `${seconds}s`;
+});
+
+const uploadSpeedText = computed(() => {
+  if (uploadProgress.speedBps <= 0) return '';
+  return `${formatFileSize(uploadProgress.speedBps)}/s`;
+});
 const kbLoading = ref(false);
 const docListLoading = ref(true);
 const isFAQ = computed(() => (kbInfo.value?.type || '') === 'faq');
@@ -1439,7 +1495,19 @@ const executeUploadBatch = async (
     return !!relativePath && relativePath.split('/').length > 2;
   });
 
+  uploadProgress.total = totalCount;
+  uploadProgress.current = 0;
+
   for (const file of files) {
+    uploadProgress.current += 1;
+    uploadProgress.fileName = file.name;
+    uploadProgress.percent = 0;
+    uploadProgress.bytesLoaded = 0;
+    uploadProgress.bytesTotal = file.size || 0;
+    uploadProgress.speedBps = 0;
+    uploadProgress.finished = false;
+    uploadProgress.visible = true;
+    resetUploadSpeed();
     try {
       const uploadData: {
         file: File
@@ -1454,7 +1522,7 @@ const executeUploadBatch = async (
         uploadData.process_config = options.processConfig;
       }
 
-      const responseData: any = await uploadKnowledgeFile(targetKbId, uploadData);
+      const responseData: any = await uploadKnowledgeFile(targetKbId, uploadData, handleUploadProgress);
       const isSuccess = responseData?.success || responseData?.code === 200 || responseData?.status === 'success' || (!responseData?.error && responseData);
       if (isSuccess) {
         successCount++;
@@ -1484,6 +1552,8 @@ const executeUploadBatch = async (
       }
     }
   }
+
+  uploadProgress.visible = false;
 
   if (successCount > 0) {
     window.dispatchEvent(new CustomEvent('knowledgeFileUploaded', {
@@ -2384,6 +2454,33 @@ async function createNewSession(value: string): Promise<void> {
     :is-faq="isFAQ"
     @changed="onTagManageChanged"
   />
+
+  <!-- 上传进度：全屏遮罩 + 实时速度/剩余时间。大文件在慢速链路上耗时数分钟，
+       必须让用户明确知道"正在上传、还要多久"，避免误以为卡死。 -->
+  <Teleport to="body">
+    <div v-if="uploadProgress.visible" class="upload-progress-overlay">
+      <div class="upload-progress-card" role="status" aria-live="polite">
+        <div class="upload-progress-title">
+          <t-icon name="upload" size="18px" />
+          <span>{{ t('knowledgeBase.uploadingTitle') }}</span>
+          <span v-if="uploadProgress.total > 1" class="upload-progress-count">
+            {{ uploadProgress.current }}/{{ uploadProgress.total }}
+          </span>
+        </div>
+        <div class="upload-progress-file" :title="uploadProgress.fileName">{{ uploadProgress.fileName }}</div>
+        <t-progress :percentage="uploadProgress.percent" :show-label="false" />
+        <div class="upload-progress-stats">
+          <span class="upload-progress-percent">{{ uploadProgress.percent }}%</span>
+          <span>{{ formatFileSize(uploadProgress.bytesLoaded) }} / {{ formatFileSize(uploadProgress.bytesTotal) }}</span>
+        </div>
+        <div class="upload-progress-hint">
+          <span v-if="uploadSpeedText">↑ {{ uploadSpeedText }}</span>
+          <span v-if="uploadEtaText">{{ t('knowledgeBase.uploadEta', { eta: uploadEtaText }) }}</span>
+          <span v-else>{{ t('knowledgeBase.uploadKeepOpen') }}</span>
+        </div>
+      </div>
+    </div>
+  </Teleport>
 </template>
 <style>
 /* 下拉菜单容器样式已统一至 @/assets/dropdown-menu.less */
@@ -2427,6 +2524,81 @@ async function createNewSession(value: string): Promise<void> {
 .tag-more-popup .tag-menu-item:hover {
   background: var(--td-bg-color-secondarycontainer);
   color: var(--td-text-color-primary);
+}
+
+/* 上传进度：全屏遮罩（z-index 高于上传确认弹窗的 3000，确保确认后立即可见） */
+.upload-progress-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 4000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(2px);
+}
+
+.upload-progress-card {
+  width: min(420px, 90vw);
+  padding: 20px 22px;
+  border-radius: 12px;
+  background: var(--td-bg-color-container);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.18);
+}
+
+.upload-progress-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  color: var(--td-text-color-primary);
+  font-size: 15px;
+  font-weight: 600;
+
+  .t-icon {
+    color: var(--td-brand-color);
+  }
+
+  .upload-progress-count {
+    color: var(--td-text-color-secondary);
+    font-size: 13px;
+    font-weight: 400;
+  }
+}
+
+.upload-progress-file {
+  margin-bottom: 12px;
+  overflow: hidden;
+  color: var(--td-text-color-secondary);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-progress-stats {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+  color: var(--td-text-color-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+
+  .upload-progress-percent {
+    color: var(--td-brand-color);
+    font-weight: 600;
+  }
+}
+
+.upload-progress-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 6px;
+  color: var(--td-text-color-placeholder);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 </style>
 <style scoped lang="less">

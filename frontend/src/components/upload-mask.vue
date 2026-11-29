@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
+import { MAX_FILE_SIZE_MB } from '@/utils'
 const { t } = useI18n()
 </script>
 <template>
     <div class="mask">
         <img class="upload-mask-img" src="@/assets/img/upload-mask.svg" alt="">
         <span class="drag-txt">{{ $t('file.upload') }}</span>
-        <span class="drag-type-txt">{{ $t('knowledgeBase.pdfDocFormat') }}</span>
-        <span class="drag-type-txt">{{ $t('knowledgeBase.textMarkdownFormat') }}</span>
+        <span class="drag-type-txt">{{ $t('knowledgeBase.pdfDocFormat', { size: MAX_FILE_SIZE_MB }) }}</span>
+        <span class="drag-type-txt">{{ $t('knowledgeBase.textMarkdownFormat', { size: MAX_FILE_SIZE_MB }) }}</span>
     </div>
 </template>
 <style scoped lang="less">
@@ -26,7 +27,6 @@ const { t } = useI18n()
     display: inline-block;
     margin: 12px 0 16px 0;
 }
-
 .drag-type-txt {
     width: 217px;
     color: var(--td-text-color-disabled);

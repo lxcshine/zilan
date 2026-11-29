@@ -1,8 +1,9 @@
 // @ts-nocheck
 <script setup lang="ts">
-import { ref, shallowRef, watch, onUnmounted, nextTick, defineAsyncComponent } from 'vue';
+import { ref, shallowRef, computed, watch, onUnmounted, nextTick, defineAsyncComponent } from 'vue';
 import { previewKnowledgeFile } from '@/api/knowledge-base/index';
 import { previewTemporaryAttachment } from '@/api/chat/temporary-attachments';
+import { formatFileSize } from '@/utils/files';
 import { MessagePlugin } from 'tdesign-vue-next';
 import hljs from 'highlight.js';
 import 'highlight.js/styles/github.css';
@@ -27,7 +28,17 @@ const props = defineProps<{
 }>();
 
 const loading = ref(false);
+// 预览下载进度：低带宽下大文件预览耗时较长，需给用户可见反馈。
+// 后端预览接口是流式响应（chunked），不带 Content-Length，此时 total=0，
+// 退化为展示"已下载 X MB"，同样能证明页面在持续推进而不是卡死。
+const loadPercent = ref(0);
+const loadBytes = ref(0);
 const error = ref('');
+const loadingText = computed(() => {
+  if (loadPercent.value > 0) return t('preview.loadingPercent', { percent: loadPercent.value });
+  if (loadBytes.value > 0) return t('preview.loadingBytes', { size: formatFileSize(loadBytes.value) });
+  return t('preview.loading');
+});
 const previewType = ref<'pdf' | 'docx' | 'image' | 'excel' | 'text' | 'markdown' | 'pptx' | 'audio' | 'unsupported'>('unsupported');
 const blobUrl = ref('');
 const textContent = ref('');
@@ -259,8 +270,14 @@ function getPreviewSourceKey(): string {
 }
 
 async function fetchPreviewBlob(): Promise<Blob> {
+  const onProgress = (e: any) => {
+    if (e?.loaded > 0) loadBytes.value = e.loaded;
+    if (e?.total > 0) {
+      loadPercent.value = Math.min(100, Math.round((e.loaded / e.total) * 100));
+    }
+  };
   if (props.knowledgeId) {
-    return previewKnowledgeFile(props.knowledgeId);
+    return previewKnowledgeFile(props.knowledgeId, onProgress);
   }
   if (props.sessionId && props.attachmentId) {
     return previewTemporaryAttachment(props.sessionId, props.attachmentId);
@@ -276,6 +293,8 @@ async function loadPreview() {
 
   cleanup();
   loading.value = true;
+  loadPercent.value = 0;
+  loadBytes.value = 0;
   error.value = '';
   previewType.value = resolvePreviewType(ft);
 
@@ -381,10 +400,16 @@ onUnmounted(() => {
       </t-space>
     </div>
 
-    <!-- Loading -->
+    <!-- Loading：大文件下载可能持续数十秒，必须给出可见进度，避免误判为卡死 -->
     <div v-if="loading" class="preview-loading">
       <t-loading size="medium" />
-      <span class="loading-text">{{ $t('preview.loading') }}</span>
+      <span class="loading-text">{{ loadingText }}</span>
+      <span v-if="loadPercent > 0 && loadPercent < 100" class="loading-hint">
+        {{ $t('preview.loadingHint') }}
+      </span>
+      <span v-else-if="loadBytes > 0" class="loading-hint">
+        {{ $t('preview.loadingHint') }}
+      </span>
     </div>
 
     <!-- Error -->
@@ -644,6 +669,7 @@ onUnmounted(() => {
   padding: 60px 20px;
   gap: 16px;
   .loading-text { color: @text-tertiary; font-size: 14px; }
+  .loading-hint { color: var(--td-text-color-placeholder); font-size: 12px; }
 }
 
 .preview-error {

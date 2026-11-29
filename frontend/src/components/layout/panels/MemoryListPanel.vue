@@ -8,7 +8,8 @@
         </template>
         <template v-else>
             <button v-for="mod in moduleRows" :key="mod.key" type="button" class="memory-panel__row"
-                :title="mod.label" @click="openMemory">
+                :class="{ 'is-active': activeKey === mod.key }"
+                :title="mod.label" @click="openMemory(mod.key)">
                 <span class="memory-panel__icon" v-html="mod.icon"></span>
                 <span class="memory-panel__name">{{ mod.label }}</span>
                 <span class="memory-panel__count">{{ mod.count }}</span>
@@ -19,15 +20,25 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { getMemoryModules } from '@/api/memory'
+import { getMemoryModules, getMemoryStatus } from '@/api/memory'
 
 const { t } = useI18n()
+const route = useRoute()
 const router = useRouter()
 
 const modules = ref<any[]>([])
+// 待确认记忆数：这些条目不注入对话，但用户在侧栏应当看到"有内容"，
+// 否则会出现「记忆流显示 0 条、点进去却有待确认卡片」的割裂感。
+const pendingCount = ref(0)
 const loading = ref(true)
+
+// 当前面板高亮：跟随 /platform/memory?module=xxx，无参数时默认 memory
+const activeKey = computed(() => {
+    const m = route.query.module
+    return typeof m === 'string' && MODULE_ORDER.includes(m) ? m : 'memory'
+})
 
 const MODULE_META: Record<string, { labelKey: string; icon: string }> = {
     soul: {
@@ -48,35 +59,39 @@ const MODULE_META: Record<string, { labelKey: string; icon: string }> = {
     },
 }
 
+const MODULE_ORDER = ['soul', 'user', 'memory', 'agent']
+
 const moduleRows = computed(() => {
-    const order = ['soul', 'user', 'memory', 'agent']
-    return order.map((key) => {
+    return MODULE_ORDER.map((key) => {
         const found = modules.value.find((m) => m.module === key)
         const meta = MODULE_META[key]
+        // 后端 fact_count 只统计 active；待确认（pending）统一计入「记忆流」，
+        // 与记忆页列表默认展示 all 的口径保持一致。
+        const base = found ? (found.fact_count ?? 0) : 0
         return {
             key,
             label: t(meta.labelKey),
             icon: meta.icon,
-            // 计数口径与画布「我的记忆」页保持一致：仅统计事实条数，
-            // 不叠加 L2 会话摘要（summary_count），避免同屏出现两个不同数字。
-            count: found ? (found.fact_count ?? 0) : 0,
+            count: key === 'memory' ? base + pendingCount.value : base,
         }
     })
 })
 
-// 记忆画布为「我的记忆」管理页：面板行统一进入该页
-const openMemory = () => {
-    router.push('/platform/memory')
+// 记忆画布为「我的记忆」管理页：面板行进入对应模块（?module=xxx）。
+// 必须携带 module 参数——若只 push /platform/memory，用户已在记忆页时
+// 属于重复导航，vue-router 会静默忽略，表现为"按钮点不动"。
+const openMemory = (key: string) => {
+    if (activeKey.value === key) return
+    router.push({ path: '/platform/memory', query: { module: key } })
 }
 
 onMounted(async () => {
-    try {
-        modules.value = await getMemoryModules()
-    } catch {
-        modules.value = []
-    } finally {
-        loading.value = false
+    const [mods, status] = await Promise.allSettled([getMemoryModules(), getMemoryStatus()])
+    modules.value = mods.status === 'fulfilled' ? mods.value : []
+    if (status.status === 'fulfilled') {
+        pendingCount.value = status.value?.pending_count ?? 0
     }
+    loading.value = false
 })
 </script>
 
@@ -104,6 +119,16 @@ onMounted(async () => {
 
     &:hover {
         background: var(--td-bg-color-container-hover);
+    }
+
+    &.is-active {
+        background: var(--td-brand-color-light);
+        color: var(--td-brand-color);
+
+        .memory-panel__name {
+            color: var(--td-brand-color);
+            font-weight: 600;
+        }
     }
 
     &:focus-visible {

@@ -233,9 +233,12 @@
             <t-input v-model="formData.baseUrl" :placeholder="getBaseUrlPlaceholder()" />
           </div>
 
-          <div v-if="formData.provider !== 'weknoracloud'" class="form-item">
-            <label class="form-label">{{
-              isSignedRerank ? signedRerankAccessKeyLabel : $t('model.editor.apiKeyOptional')
+          <!-- API Key：远端服务商必填（本地 Ollama / 平台托管除外）。
+               API Key 是调用第三方模型服务的准入凭证，缺失时模型必然调用失败，
+               因此不能作为「可选」项。 -->
+          <div v-if="formData.source === 'remote' && formData.provider !== 'weknoracloud'" class="form-item">
+            <label class="form-label" :class="{ required: !isEdit || !credentialMeta.api_key?.configured }">{{
+              isSignedRerank ? signedRerankAccessKeyLabel : $t('model.editor.apiKeyLabel')
             }}</label>
             <!--
               Edit mode: credentials live behind the /credentials subresource
@@ -1520,6 +1523,18 @@ const handleConfirm = async () => {
       } catch {
         MessagePlugin.warning(t('model.editor.validation.baseUrlInvalid'))
         return
+      }
+
+      // API Key 必填：第三方服务商没有凭证无法调用。
+      // 编辑模式下 apiKey 留空表示"沿用已存储的凭证"，只有从未配置过时才要求补填；
+      // AK/SK 型 Rerank 的凭证走单独字段，这里不重复校验。
+      if (!isSignedRerank.value) {
+        const typedApiKey = (formData.value.apiKey ?? '').trim()
+        const storedConfigured = Boolean(credentialMeta.value?.api_key?.configured)
+        if (!typedApiKey && !(isEdit.value && storedConfigured)) {
+          MessagePlugin.warning(t('model.editor.validation.apiKeyRequired'))
+          return
+        }
       }
     }
 

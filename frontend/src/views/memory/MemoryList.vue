@@ -46,15 +46,24 @@
               <span
                 class="memory-module-count"
                 :title="m.value === 'memory' && summaryCount > 0 ? t('memory.modules.summaryTitle', { n: summaryCount }) : undefined"
-                :aria-label="t('memory.modules.countLabel', { module: m.label, count: moduleCounts[m.value] ?? 0 })"
+                :aria-label="t('memory.modules.countLabel', { module: m.label, count: displayModuleCounts[m.value] ?? 0 })"
               >
-                {{ moduleCounts[m.value] ?? 0 }}
+                {{ displayModuleCounts[m.value] ?? 0 }}
               </span>
             </button>
           </div>
 
           <!-- ===== Memory 记忆流模块（P0-1 列表，零回退） ===== -->
           <template v-if="activeModule === 'memory'">
+            <!-- 待确认提示：抽取的记忆初始为 pending，需确认后才注入对话 -->
+            <div v-if="pendingCount > 0" class="memory-pending-banner">
+              <t-icon name="info-circle" size="16px" />
+              <span class="memory-pending-text">{{ t('memory.pendingBanner', { count: pendingCount }) }}</span>
+              <t-button variant="text" size="small" @click="statusFilter = 'pending'">
+                {{ t('memory.pendingView') }}
+              </t-button>
+            </div>
+
             <div class="memory-filter-bar">
               <div class="memory-category-tabs">
                 <button
@@ -135,6 +144,8 @@
                   :fact="fact"
                   @edit="openEdit"
                   @delete="confirmDelete"
+                  @confirm="handleConfirmFact"
+                  @reject="handleRejectFact"
                 />
               </div>
 
@@ -615,6 +626,7 @@ import { useI18n } from 'vue-i18n'
 import { MessagePlugin } from 'tdesign-vue-next'
 import MemoryFactCard from '@/components/memory/MemoryFactCard.vue'
 import {
+  confirmMemoryFact,
   deleteAllMemories,
   deleteMemoryFact,
   getAgentTips,
@@ -623,6 +635,7 @@ import {
   getProfileCard,
   getSoulCard,
   listMemoryFacts,
+  rejectMemoryFact,
   updateMemoryFact,
   type AgentFeedbackItem,
   type AgentTipsCardData,
@@ -659,6 +672,14 @@ const notAvailable = ref(false)
 const activeModule = ref<MemoryModule>(DEFAULT_MODULE)
 const moduleCounts = ref<Record<string, number>>({})
 const summaryCount = ref(0)
+// 待确认记忆数：对话抽取的记忆初始为 pending，用户确认后才注入对话。
+const pendingCount = ref(0)
+// 模块卡计数展示口径：后端 fact_count 只统计 active，待确认（pending）统一
+// 计入「记忆流」，与列表默认 all 的口径一致，避免卡片显示 0 条却列出内容。
+const displayModuleCounts = computed<Record<string, number>>(() => ({
+  ...moduleCounts.value,
+  memory: (moduleCounts.value.memory ?? 0) + pendingCount.value,
+}))
 
 // Memory 模块列表（P0-1）
 const items = ref<MemoryFact[]>([])
@@ -666,7 +687,9 @@ const total = ref(0)
 const factCount = ref(0)
 const page = ref(1)
 const category = ref<'' | MemoryCategory>('')
-const statusFilter = ref<'active' | 'done' | 'archived' | 'all'>('active')
+// 默认展示全部状态：对话抽取的记忆初始为 pending（待用户确认），若默认只查
+// active，用户会看到"明明有记录却列表为空"。pending 在卡片上单独标注并可确认。
+const statusFilter = ref<'active' | 'pending' | 'done' | 'archived' | 'all'>('all')
 const searchKeyword = ref('')
 const counts = ref<Record<string, number>>({})
 
@@ -713,14 +736,15 @@ const categoryTabs = computed(() => [
 ])
 
 const statusOptions = computed(() => [
+  { label: t('memory.status.all'), value: 'all' },
+  { label: t('memory.status.pending'), value: 'pending' },
   { label: t('memory.status.active'), value: 'active' },
   { label: t('memory.status.done'), value: 'done' },
   { label: t('memory.status.archived'), value: 'archived' },
-  { label: t('memory.status.all'), value: 'all' },
 ])
 
 const hasFilter = computed(
-  () => category.value !== '' || statusFilter.value !== 'active' || searchKeyword.value.trim() !== '',
+  () => category.value !== '' || statusFilter.value !== 'all' || searchKeyword.value.trim() !== '',
 )
 
 const clearArmed = computed(() => clearText.value.trim() === t('memory.clear.confirmWord'))
@@ -765,7 +789,8 @@ async function fetchStatus() {
   try {
     const data = await getMemoryStatus()
     memoryEnabled.value = data.enabled
-    factCount.value = data.fact_count
+    // 页面口径：生效中 + 待确认，避免"列表有 3 条、标题却说 0 条"的矛盾。
+    factCount.value = (data.fact_count ?? 0) + (data.pending_count ?? 0)
   } catch {
     // 状态获取失败不阻塞列表；开关保持默认显示，用户可重试。
   } finally {
@@ -896,7 +921,39 @@ function loadActiveModule() {
 function refreshAll() {
   fetchStatus()
   fetchModuleCounts()
+  fetchPendingCount()
   loadActiveModule()
+}
+
+async function fetchPendingCount() {
+  try {
+    const data = await listMemoryFacts({ status: 'pending', page: 1, page_size: 1 })
+    pendingCount.value = data.total ?? 0
+  } catch {
+    // 增强信息，失败静默
+  }
+}
+
+/** 确认一条待确认记忆：确认后才会进入对话召回范围 */
+async function handleConfirmFact(fact: MemoryFact) {
+  try {
+    await confirmMemoryFact(fact.id)
+    MessagePlugin.success(t('memory.confirm.success'))
+    refreshAll()
+  } catch {
+    MessagePlugin.error(t('memory.confirm.failed'))
+  }
+}
+
+/** 拒绝一条待确认记忆：归档后不再提示，也不会被召回 */
+async function handleRejectFact(fact: MemoryFact) {
+  try {
+    await rejectMemoryFact(fact.id)
+    MessagePlugin.success(t('memory.confirm.rejected'))
+    refreshAll()
+  } catch {
+    MessagePlugin.error(t('memory.confirm.failed'))
+  }
 }
 
 // ---- 模块导航 ----
@@ -1239,6 +1296,31 @@ onBeforeUnmount(() => {
   .t-icon {
     color: var(--td-warning-color-5);
     flex: none;
+  }
+}
+
+// ---- 待确认提示条：抽取的记忆需确认后才注入对话 ----
+.memory-pending-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--td-warning-color-3);
+  border-radius: 8px;
+  background: var(--td-warning-color-1);
+  color: var(--td-text-color-primary);
+  font-size: 13px;
+  line-height: 20px;
+
+  .t-icon {
+    color: var(--td-warning-color-5);
+    flex: none;
+  }
+
+  .memory-pending-text {
+    flex: 1;
+    min-width: 0;
   }
 }
 

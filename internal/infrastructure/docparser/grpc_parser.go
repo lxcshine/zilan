@@ -23,10 +23,14 @@ import (
 func getMaxMessageSize() int {
 	if sizeStr := os.Getenv("MAX_FILE_SIZE_MB"); sizeStr != "" {
 		if size, err := strconv.Atoi(sizeStr); err == nil && size > 0 {
-			return size * 1024 * 1024
+			// 传输上限 ≠ 策略上限：策略由 handler/nginx/前端按
+			// MAX_FILE_SIZE_MB 精确卡口；gRPC 消息在文件字节之外还携带
+			// proto 包装开销，留 1MiB 余量防止"恰好等于上限"的文件在
+			// 传输层被误杀。
+			return size*1024*1024 + 1024*1024
 		}
 	}
-	return 50 * 1024 * 1024
+	return 36 * 1024 * 1024 // default 35MB + 1MiB headroom
 }
 
 // GRPCDocumentReader implements DocumentReader over gRPC.

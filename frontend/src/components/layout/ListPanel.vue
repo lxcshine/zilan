@@ -1202,6 +1202,16 @@ const onDragHandleMouseDown = (e: MouseEvent) => {
 
 .session-chat-row {
     border-radius: var(--td-radius-default);
+    padding: 3px 2px;
+
+    // 相邻会话之间画一条极细分隔线：长列表里没有分隔很难定位当前读的是哪一条
+    & + & {
+        border-top: 1px solid var(--td-component-stroke);
+    }
+
+    &:hover {
+        background: var(--td-bg-color-container-hover);
+    }
 
     &--active {
         background: var(--td-bg-color-container-hover);
