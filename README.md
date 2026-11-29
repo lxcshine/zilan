@@ -253,11 +253,13 @@ Fully modular pipeline from document parsing, vectorization, and retrieval to LL
 ### 📦 Installation & Launch
 
 ```bash
-git clone <your-repository-url> zilan
+git clone https://github.com/lxcshine/zilan.git zilan
 cd zilan
 cp .env.example .env   # Edit .env as needed, see comments in the file
 docker compose up -d   # Start core services
 ```
+
+> For a production deployment (PostgreSQL primary/replica, Redis, Neo4j, MinIO, nginx with landing page), jump to [Production Deployment](#-production-deployment-step-by-step).
 
 Once started, visit **http://localhost** to get started.
 
@@ -369,9 +371,286 @@ docker compose -f docker-compose.dev.yml --profile neo4j up -d
 
 | Service | URL |
 |---------|-----|
-| Web UI | `http://localhost` |
-| Backend API | `http://localhost:8080` |
+| Landing page (production stack) | `http://localhost` |
+| Web UI / API (production stack) | `http://localhost:8080` |
+| Web UI (local dev stack) | `http://localhost` |
 | Langfuse Tracing | `http://localhost:3000` |
+
+## 🏭 Production Deployment (Step by Step)
+
+`docker-compose.prod.yml` is the production topology. The commands below take a **bare Linux server** to a running instance; follow them in order and substitute `<your-server>` with your own host name or IP address.
+
+| Component | Service name | Port |
+|-----------|--------------|------|
+| Landing page (static, single file) | `edge` (nginx) | `80` |
+| Web UI + API (reverse proxy, load balanced) | `edge` → `app` replicas | `8080` |
+| Forward proxy (private networks only) | `edge` (nginx) | `3128` |
+| PostgreSQL primary (ParadeDB: pgvector + BM25) | `postgres-primary` | internal |
+| PostgreSQL streaming replica | `postgres-replica` | internal |
+| Redis (streams + asynq task queue) | `redis` | internal |
+| Neo4j (knowledge graph) | `neo4j` | internal |
+| MinIO (shared object storage) | `minio` | internal |
+
+> In-container nginx always listens on port 80; the host maps `8080 → 80`. Host port `80` is reserved for the landing page, which has exactly one button that jumps to `8080`.
+
+### Step 0 — Server prerequisites
+
+- Linux (Ubuntu 22.04+ recommended), shell access as root or a sudo user
+- **2 vCPU / 4 GB RAM recommended**. 2 vCPU / 2 GB also works if you add swap (see Step 2) — the Go and Python builds are the memory peak
+- 20 GB+ free disk (images total roughly 14 GB)
+- Open inbound TCP **80** and **8080** in your firewall *and* your cloud security group
+
+### Step 1 — Install Docker Engine and Compose v2
+
+```bash
+# Install (mainland China: the Aliyun mirror flag keeps the download fast)
+curl -fsSL https://get.docker.com | bash -s -- --mirror Aliyun
+
+systemctl enable --now docker
+
+docker --version && docker compose version   # Compose v2 required
+```
+
+If your install only provides the legacy `docker-compose` binary (v2.x standalone), every command below works unchanged — just replace `docker compose` with `docker-compose`.
+
+### Step 2 — Add swap (only needed when RAM ≤ 2 GB)
+
+```bash
+fallocate -l 4G /swapfile
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+free -m
+```
+
+Without swap the image build can be killed by the OOM killer on a 2 GB box.
+
+### Step 3 — Use a domestic registry mirror (mainland China only)
+
+Docker Hub is usually unreachable from mainland China. Configure a working mirror before pulling anything:
+
+```bash
+cat > /etc/docker/daemon.json <<'EOF'
+{
+  "registry-mirrors": [
+    "https://docker.1panel.live",
+    "https://docker.m.daocloud.io"
+  ],
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "50m", "max-file": "3" }
+}
+EOF
+
+systemctl restart docker
+docker info | grep -A3 'Registry Mirrors'   # should list both mirrors
+
+docker pull alpine:3.20                     # smoke test
+```
+
+Skip this step outside mainland China.
+
+### Step 4 — Get the code and build the frontend bundle
+
+```bash
+git clone https://github.com/lxcshine/zilan.git zilan
+cd zilan
+
+# The frontend image is a static nginx image built from `frontend/dist`,
+# so the bundle has to exist before `docker compose build` runs.
+./scripts/build_frontend_dist.sh
+```
+
+`build_frontend_dist.sh` needs Node.js 20+ and npm. If you would rather not install Node on the host, build the bundle in a container instead:
+
+```bash
+docker run --rm -v "$PWD/frontend:/app" -w /app node:20-bookworm \
+  sh -c "npm ci && npm run build"
+```
+
+### Step 5 — Create the production `.env`
+
+```bash
+cp .env.prod.example .env
+chmod 600 .env
+```
+
+The template contains **placeholders only** — every secret must be replaced. Generate them:
+
+```bash
+# 32-hex-character random values (one per service)
+for k in DB_PASSWORD REPLICATION_PASSWORD REDIS_PASSWORD NEO4J_PASSWORD MINIO_SECRET_ACCESS_KEY; do
+  echo "$k=$(openssl rand -hex 16)"
+done
+
+# SYSTEM_AES_KEY must be exactly 32 characters (AES-256)
+echo "SYSTEM_AES_KEY=$(openssl rand -hex 16)"
+# JWT_SECRET: any long random string
+echo "JWT_SECRET=$(openssl rand -hex 32)"
+```
+
+Then fill in `.env`:
+
+| Variable | Required | Notes |
+|----------|----------|-------|
+| `DB_PASSWORD` / `REPLICATION_PASSWORD` | ✅ | PostgreSQL app user and streaming-replication user |
+| `REDIS_PASSWORD` / `NEO4J_PASSWORD` | ✅ | Redis and Neo4j auth |
+| `MINIO_SECRET_ACCESS_KEY` | ✅ | MinIO root secret (≥ 8 chars) |
+| `SYSTEM_AES_KEY` | ✅ | **Exactly 32 characters.** Encrypts stored API keys and data-source credentials. Losing it makes that data unrecoverable — keep an offline copy |
+| `JWT_SECRET` | ✅ | Session token signing key |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL_NAME` | ✅ | Chat model (any OpenAI-compatible endpoint) |
+| `VLM_BASE_URL` / `VLM_API_KEY` / `VLM_MODEL_NAME` | ✅ | Vision model — required for scanned-PDF OCR |
+| `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL_NAME` / `EMBEDDING_DIMENSION` | ✅ | Retrieval embeddings. `EMBEDDING_DIMENSION` must match the model's real output size |
+| `DISABLE_REGISTRATION` | first boot | Set `false` for the very first boot so you can create the admin account, then set `true` (see Step 8) |
+| `WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL` | first boot | Email you will register; it is auto-promoted to system administrator on startup |
+| `FRONTEND_BASE_URL` / `APP_EXTERNAL_URL` | optional | Public origin of your instance, e.g. `http://<your-server>:8080` |
+| `DB_REPLICAS` | optional | `postgres-replica:5432` enables read/write splitting — see the note below |
+
+> **Read/write splitting:** `DB_REPLICAS` routes non-transactional `SELECT`s to the replica. Leave it empty when running the ParadeDB *Community* image: BM25 keyword search cannot be served from a standby (`SQLSTATE 0A000`) unless the binary is built with the "keyword search always hits primary" patch included in this repository. With the official image, empty is the correct value.
+
+### Step 6 — Start the stack
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+The first build compiles Go, installs Python dependencies and pulls Neo4j/MinIO; on 2 vCPU expect **40–90 minutes**. Watch progress:
+
+```bash
+docker compose -f docker-compose.prod.yml ps
+docker logs -f zilan-app-1
+```
+
+To speed things up on a small machine, build one service at a time (services are built strictly in sequence):
+
+```bash
+COMPOSE_PARALLEL_LIMIT=1 docker compose -f docker-compose.prod.yml build app
+COMPOSE_PARALLEL_LIMIT=1 docker compose -f docker-compose.prod.yml build docreader
+```
+
+### Step 7 — Verify the deployment
+
+```bash
+# 1. Landing page on port 80 and the app on 8080
+curl -s -o /dev/null -w 'landing %{http_code}\n' http://127.0.0.1/
+curl -s -o /dev/null -w 'app     %{http_code}\n' http://127.0.0.1:8080/healthz
+
+# 2. All containers healthy
+docker compose -f docker-compose.prod.yml ps
+
+# 3. Streaming replication is up
+docker exec zilan-postgres-primary psql -U postgres -d zilan \
+  -c "select client_addr, state, sync_state from pg_stat_replication;"
+
+# 4. The replica really is read-only (must fail with a read-only transaction error)
+docker exec zilan-postgres-replica psql -U postgres -d zilan -c "select pg_is_in_recovery();"
+docker exec zilan-postgres-replica psql -U postgres -d zilan -c "create table _probe(id int);"
+
+# 5. Startup wiring: read/write splitting, tracing, migrations
+docker logs zilan-app-1 2>&1 | grep -E '\[db\]|\[reqtrace\]|migrated from'
+```
+
+### Step 8 — Create the first system administrator
+
+The stack ships with **no default account**. On the very first boot only:
+
+```bash
+# .env
+DISABLE_REGISTRATION=false
+WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL=you@example.com
+```
+
+```bash
+docker compose -f docker-compose.prod.yml up -d app
+
+# Register through the UI (http://<your-server>:8080) or the API:
+curl -s -X POST http://127.0.0.1:8080/api/v1/auth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","email":"you@example.com","password":"ChangeMe2026"}'
+```
+
+Restart the app so bootstrap promotes that account:
+
+```bash
+docker compose -f docker-compose.prod.yml restart app
+docker logs zilan-app-1 2>&1 | grep -i 'promoted.*system admin'
+```
+
+Now **close public registration**:
+
+```bash
+sed -i 's/^DISABLE_REGISTRATION=.*/DISABLE_REGISTRATION=true/' .env
+docker compose -f docker-compose.prod.yml up -d app
+```
+
+> Adding a second (non-admin) user afterwards: temporarily set `DISABLE_REGISTRATION=false`, register, then set it back to `true`. Each registration creates its own workspace; to share documents, invite the user from Workspace → Members instead.
+
+### Step 9 — Landing page and ports
+
+The landing page is already part of the stack (`landing/index.html`, mounted read-only into `edge`, served on host port `80`). Only one file needs to change when you edit copy:
+
+```bash
+# edit locally, then re-upload — no container restart needed (HTML is served with no-cache)
+scp landing/index.html <user>@<your-server>:/opt/zilan/landing/index.html
+```
+
+If host port 80 is already taken, override the mapping:
+
+```bash
+# .env
+LANDING_HTTP_PORT=8081
+```
+
+### Step 10 — Scale the API horizontally
+
+`app` has no fixed container name, so it can be scaled; nginx re-resolves the service name every 10 s through Docker DNS:
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --scale app=3
+
+# requirements for multi-replica:
+#   STORAGE_TYPE=minio   (an `app` replica cannot share local disk)
+#   STREAM_MANAGER_TYPE=redis
+#   DB_REPLICAS may stay empty; read/write splitting is orthogonal
+```
+
+Keep `DB_MAX_OPEN_CONNS` sensible: `replicas × max_open` must stay below PostgreSQL's `max_connections`.
+
+### Day-2 operations
+
+```bash
+# logs
+docker compose -f docker-compose.prod.yml logs -f app
+tail -f /var/lib/docker/volumes/zilan_app-logs/_data/zilan.log
+
+# config change + restart (only the affected service)
+docker compose -f docker-compose.prod.yml up -d app
+
+# upgrade: pull new code, rebuild only what changed
+git pull
+./scripts/build_frontend_dist.sh
+docker compose -f docker-compose.prod.yml up -d --build app docreader frontend
+
+# database backup (requires a separate backup target — never the primary volume)
+docker exec zilan-postgres-primary pg_dump -U postgres -d zilan -Fc > zilan-$(date +%F).dump
+
+# stop everything (data lives in named volumes and survives)
+docker compose -f docker-compose.prod.yml down
+```
+
+**Never run `down -v`** on a production host — `-v` deletes the volumes, including the primary database.
+
+### Troubleshooting
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| `docker pull` hangs at 0 B/s | Docker Hub unreachable | Configure mirrors (Step 3) |
+| Build killed, exit code 137 | Out of memory while compiling | Add swap (Step 2), build services one at a time |
+| `COPY /app/Zilan: not found` | Binary name mismatch | `BINARY_NAME` in `Makefile` must equal the name in `docker/Dockerfile.app` |
+| App starts but keyword search errors with `SQLSTATE 0A000` | Read replica serving a ParadeDB BM25 index | Set `DB_REPLICAS=` (empty) |
+| `no procedure with the name apoc.periodic.iterate` | Neo4j APOC plugin missing | Put `apoc-<version>-core.jar` into `docker/neo4j/plugins/` and restart `neo4j` |
+| Registration fails with `idx_users_phone` duplicate key | Empty phone stored as `''` under a unique index | `update users set phone = null where phone = '';` |
+| `nginx: [warn] worker_connections exceed open file resource limit` | Low `nofile` in the container | Harmless; raise `--ulimit nofile` if you need > 1024 concurrent connections |
 
 ## Knowledge Graph
 

@@ -253,13 +253,15 @@ conversation:
 ### 📦 安装与启动
 
 ```bash
-git clone <你的代码仓库地址> zilan
+git clone https://github.com/lxcshine/zilan.git zilan
 cd zilan
 cp .env.example .env   # 按需编辑 .env，详见文件内注释
 docker compose up -d   # 启动核心服务
 ```
 
 启动成功后访问 **http://localhost** 即可使用。
+
+> 生产部署（PostgreSQL 主从、Redis、Neo4j、MinIO、带落地首页的 nginx）请直接跳到 [生产部署](#-生产部署逐步操作)。
 
 > 如需使用本地 Ollama 模型，请先运行 `ollama serve > /dev/null 2>&1 &`
 
@@ -369,9 +371,286 @@ docker compose -f docker-compose.dev.yml --profile neo4j up -d
 
 | 服务 | 地址 |
 |------|------|
-| Web UI | `http://localhost` |
-| 后端 API | `http://localhost:8080` |
+| 落地首页（生产编排） | `http://localhost` |
+| Web UI / API（生产编排） | `http://localhost:8080` |
+| Web UI（本地开发编排） | `http://localhost` |
 | 链路追踪 (Langfuse) | `http://localhost:3000` |
+
+## 🏭 生产部署（逐步操作）
+
+`docker-compose.prod.yml` 是生产编排。下面的命令可以把**一台空白的 Linux 服务器**一路带到可用的生产实例，请按顺序执行，并把 `<your-server>` 换成你自己的主机名或 IP。
+
+| 组件 | 服务名 | 端口 |
+|------|--------|------|
+| 落地首页（静态单文件） | `edge`（nginx） | `80` |
+| Web UI + API（反向代理、负载均衡） | `edge` → `app` 多副本 | `8080` |
+| 正向代理（仅私网可用） | `edge`（nginx） | `3128` |
+| PostgreSQL 主库（ParadeDB：pgvector + BM25） | `postgres-primary` | 内部 |
+| PostgreSQL 流复制副本 | `postgres-replica` | 内部 |
+| Redis（流式会话 + asynq 任务队列） | `redis` | 内部 |
+| Neo4j（知识图谱） | `neo4j` | 内部 |
+| MinIO（共享对象存储） | `minio` | 内部 |
+
+> 容器内的 nginx 始终监听 80，宿主机做 `8080 → 80` 映射；宿主机 `80` 端口留给落地首页，首页上只有一个按钮，点击后跳到 `8080`。
+
+### 步骤 0 — 服务器前提
+
+- Linux（建议 Ubuntu 22.04+），可用的 root 或 sudo 账号
+- **建议 2 核 4 GB 内存**。2 核 2 GB 也能跑，但必须加 swap（见步骤 2）——Go 与 Python 编译是内存峰值点
+- 剩余磁盘 ≥ 20 GB（镜像总量约 14 GB）
+- 在防火墙**和**云厂商安全组里放行入站 TCP **80** 与 **8080**
+
+### 步骤 1 — 安装 Docker Engine 与 Compose v2
+
+```bash
+# 国内网络：加 --mirror Aliyun 走阿里云镜像，下载更快
+curl -fsSL https://get.docker.com | bash -s -- --mirror Aliyun
+
+systemctl enable --now docker
+
+docker --version && docker compose version   # 必须是 Compose v2
+```
+
+若系统只提供独立的 `docker-compose` 二进制（v2.x 独立版），下面所有命令同样适用，把 `docker compose` 换成 `docker-compose` 即可。
+
+### 步骤 2 — 加 swap（内存 ≤ 2 GB 时必做）
+
+```bash
+fallocate -l 4G /swapfile
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+free -m
+```
+
+2 GB 内存的机器不加 swap，镜像构建阶段很可能被 OOM Killer 杀掉。
+
+### 步骤 3 — 配置国内镜像加速（仅中国大陆需要）
+
+Docker Hub 在国内通常不可直连，拉镜像前先配好可用镜像源：
+
+```bash
+cat > /etc/docker/daemon.json <<'EOF'
+{
+  "registry-mirrors": [
+    "https://docker.1panel.live",
+    "https://docker.m.daocloud.io"
+  ],
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "50m", "max-file": "3" }
+}
+EOF
+
+systemctl restart docker
+docker info | grep -A3 'Registry Mirrors'   # 应列出两个镜像源
+
+docker pull alpine:3.20                     # 冒烟测试
+```
+
+境外服务器可跳过本步骤。
+
+### 步骤 4 — 获取代码并构建前端产物
+
+```bash
+git clone https://github.com/lxcshine/zilan.git zilan
+cd zilan
+
+# 前端镜像是「静态 nginx 镜像 + frontend/dist」，所以必须先产出 dist，
+# 否则后面 docker compose build 会失败。
+./scripts/build_frontend_dist.sh
+```
+
+该脚本需要 Node.js 20+ 与 npm。若不想在宿主机装 Node，可用容器构建：
+
+```bash
+docker run --rm -v "$PWD/frontend:/app" -w /app node:20-bookworm \
+  sh -c "npm ci && npm run build"
+```
+
+### 步骤 5 — 生成生产 `.env`
+
+```bash
+cp .env.prod.example .env
+chmod 600 .env
+```
+
+模板里**全是占位符**，所有密钥都必须替换。生成方式：
+
+```bash
+# 每个服务一个 32 位十六进制随机串
+for k in DB_PASSWORD REPLICATION_PASSWORD REDIS_PASSWORD NEO4J_PASSWORD MINIO_SECRET_ACCESS_KEY; do
+  echo "$k=$(openssl rand -hex 16)"
+done
+
+# SYSTEM_AES_KEY 必须正好 32 个字符（AES-256）
+echo "SYSTEM_AES_KEY=$(openssl rand -hex 16)"
+# JWT_SECRET：任意长随机串
+echo "JWT_SECRET=$(openssl rand -hex 32)"
+```
+
+然后逐项填入 `.env`：
+
+| 变量 | 是否必填 | 说明 |
+|------|----------|------|
+| `DB_PASSWORD` / `REPLICATION_PASSWORD` | ✅ | PostgreSQL 应用账号与流复制账号口令 |
+| `REDIS_PASSWORD` / `NEO4J_PASSWORD` | ✅ | Redis 与 Neo4j 认证口令 |
+| `MINIO_SECRET_ACCESS_KEY` | ✅ | MinIO root 密钥（≥ 8 字符） |
+| `SYSTEM_AES_KEY` | ✅ | **必须正好 32 个字符**。用于加密库中存储的 API Key 与数据源凭据；丢失则这部分数据不可恢复，请离线备份 |
+| `JWT_SECRET` | ✅ | 会话 Token 签名密钥 |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL_NAME` | ✅ | 问答大模型（任意 OpenAI 兼容端点） |
+| `VLM_BASE_URL` / `VLM_API_KEY` / `VLM_MODEL_NAME` | ✅ | 视觉模型 —— 扫描件 OCR 必需 |
+| `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL_NAME` / `EMBEDDING_DIMENSION` | ✅ | 检索向量模型；`EMBEDDING_DIMENSION` 必须与模型真实输出维度一致 |
+| `DISABLE_REGISTRATION` | 首次启动 | 第一次启动设为 `false` 以便创建管理员，创建完改回 `true`（见步骤 8） |
+| `WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL` | 首次启动 | 你准备注册的邮箱，启动时会自动提升为系统管理员 |
+| `FRONTEND_BASE_URL` / `APP_EXTERNAL_URL` | 可选 | 实例对外地址，例如 `http://<your-server>:8080` |
+| `DB_REPLICAS` | 可选 | 填 `postgres-replica:5432` 开启读写分离，注意事项见下方 |
+
+> **关于读写分离**：`DB_REPLICAS` 会把非事务 `SELECT` 分流到副本。若使用 ParadeDB **Community** 官方镜像，请保持为空——BM25 关键词检索无法在 standby 上执行（报 `SQLSTATE 0A000`）；本仓库代码已包含「关键词检索强制走主库」的补丁，只有用**含该补丁自行构建的镜像**时才可以开启读写分离。
+
+### 步骤 6 — 启动整套服务
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+首次构建要编译 Go、安装 Python 依赖并拉取 Neo4j/MinIO；2 核机器约需 **40–90 分钟**。观察进度：
+
+```bash
+docker compose -f docker-compose.prod.yml ps
+docker logs -f zilan-app-1
+```
+
+小内存机器建议逐个服务串行构建（默认就是串行，显式声明可避免误并发）：
+
+```bash
+COMPOSE_PARALLEL_LIMIT=1 docker compose -f docker-compose.prod.yml build app
+COMPOSE_PARALLEL_LIMIT=1 docker compose -f docker-compose.prod.yml build docreader
+```
+
+### 步骤 7 — 验证部署
+
+```bash
+# 1. 80 端口首页与 8080 应用
+curl -s -o /dev/null -w 'landing %{http_code}\n' http://127.0.0.1/
+curl -s -o /dev/null -w 'app     %{http_code}\n' http://127.0.0.1:8080/healthz
+
+# 2. 所有容器健康
+docker compose -f docker-compose.prod.yml ps
+
+# 3. 流复制已建立
+docker exec zilan-postgres-primary psql -U postgres -d zilan \
+  -c "select client_addr, state, sync_state from pg_stat_replication;"
+
+# 4. 副本确实是只读（建表必须报 read-only transaction 错误）
+docker exec zilan-postgres-replica psql -U postgres -d zilan -c "select pg_is_in_recovery();"
+docker exec zilan-postgres-replica psql -U postgres -d zilan -c "create table _probe(id int);"
+
+# 5. 启动接线：读写分离、链路追踪、数据库迁移
+docker logs zilan-app-1 2>&1 | grep -E '\[db\]|\[reqtrace\]|migrated from'
+```
+
+### 步骤 8 — 创建第一个系统管理员
+
+系统**不带任何默认账号**。仅在首次启动时：
+
+```bash
+# .env
+DISABLE_REGISTRATION=false
+WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL=you@example.com
+```
+
+```bash
+docker compose -f docker-compose.prod.yml up -d app
+
+# 通过 UI（http://<your-server>:8080）注册，或直接调接口：
+curl -s -X POST http://127.0.0.1:8080/api/v1/auth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","email":"you@example.com","password":"ChangeMe2026"}'
+```
+
+重启 app，让 bootstrap 把它提升为系统管理员：
+
+```bash
+docker compose -f docker-compose.prod.yml restart app
+docker logs zilan-app-1 2>&1 | grep -i 'promoted.*system admin'
+```
+
+随后**关闭公开注册**：
+
+```bash
+sed -i 's/^DISABLE_REGISTRATION=.*/DISABLE_REGISTRATION=true/' .env
+docker compose -f docker-compose.prod.yml up -d app
+```
+
+> 之后要新增普通用户：临时把 `DISABLE_REGISTRATION` 改为 `false`，注册完再改回 `true`。每次注册会创建独立工作区；如需共享资料，请在工作区「成员」里邀请该用户，而不是共用账号。
+
+### 步骤 9 — 落地首页与端口
+
+落地首页已包含在编排中（`landing/index.html` 只读挂载进 `edge`，由宿主机 `80` 端口提供）。改文案时只需要替换这一个文件：
+
+```bash
+# 本地改完后上传即可，无需重启容器（HTML 已设为 no-cache）
+scp landing/index.html <user>@<your-server>:/opt/zilan/landing/index.html
+```
+
+若宿主机 80 已被占用，改映射即可：
+
+```bash
+# .env
+LANDING_HTTP_PORT=8081
+```
+
+### 步骤 10 — 横向扩容 API
+
+`app` 没有固定容器名，可以随意扩容；nginx 每 10 秒通过 Docker DNS 重新解析服务名：
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --scale app=3
+
+# 多副本的前提：
+#   STORAGE_TYPE=minio        （多副本无法共享本地磁盘）
+#   STREAM_MANAGER_TYPE=redis
+#   DB_REPLICAS 可以留空，读写分离与多副本互不影响
+```
+
+注意 `DB_MAX_OPEN_CONNS`：`副本数 × max_open` 不能超过 PostgreSQL 的 `max_connections`。
+
+### 日常运维
+
+```bash
+# 日志
+docker compose -f docker-compose.prod.yml logs -f app
+tail -f /var/lib/docker/volumes/zilan_app-logs/_data/zilan.log
+
+# 改配置后只重启受影响的服务
+docker compose -f docker-compose.prod.yml up -d app
+
+# 升级：拉新代码，只重建变化的部分
+git pull
+./scripts/build_frontend_dist.sh
+docker compose -f docker-compose.prod.yml up -d --build app docreader frontend
+
+# 数据库备份（务必落到独立备份介质，不要备份回主库卷）
+docker exec zilan-postgres-primary pg_dump -U postgres -d zilan -Fc > zilan-$(date +%F).dump
+
+# 停止全部服务（数据在命名卷里，卷不受影响）
+docker compose -f docker-compose.prod.yml down
+```
+
+生产环境**永远不要执行 `down -v`**——`-v` 会删掉所有数据卷，包括主库。
+
+### 常见问题
+
+| 现象 | 原因 | 处理 |
+|------|------|------|
+| `docker pull` 卡在 0 B/s | Docker Hub 不可达 | 配置镜像加速（步骤 3） |
+| 构建被杀，exit code 137 | 编译期内存不足 | 加 swap（步骤 2），逐个服务构建 |
+| `COPY /app/Zilan: not found` | 二进制名不一致 | `Makefile` 的 `BINARY_NAME` 必须与 `docker/Dockerfile.app` 中的名字一致 |
+| 应用起来了但关键词检索报 `SQLSTATE 0A000` | 只读副本在执行 ParadeDB BM25 检索 | 把 `DB_REPLICAS` 置空 |
+| `no procedure with the name apoc.periodic.iterate` | Neo4j 未安装 APOC 插件 | 把 `apoc-<版本>-core.jar` 放入 `docker/neo4j/plugins/` 后重启 `neo4j` |
+| 注册报 `idx_users_phone` 唯一键冲突 | 空手机号被写成 `''` 触发唯一索引 | `update users set phone = null where phone = '';` |
+| `nginx: [warn] worker_connections exceed open file resource limit` | 容器内 `nofile` 过低 | 无害；需要 > 1024 并发时调大 `--ulimit nofile` |
 
 ## 文档知识图谱
 

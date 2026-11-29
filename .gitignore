@@ -6,6 +6,8 @@
 !.env.example
 # 生产部署模板同理：只含占位符与说明，不含真实密钥
 !.env.prod.example
+# Neo4j APOC 插件目录占位符（目录本身要入库，jar 包体积大不入库）
+!docker/neo4j/plugins/.gitkeep
 
 # 敏感文件
 *.pem
