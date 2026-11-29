@@ -7,29 +7,28 @@
         <div class="quick-actions__item-wrap">
             <button type="button" class="quick-actions__item" :aria-label="t('quickActions.docAnalyze')"
                 :title="t('quickActions.docAnalyze')" @click="fileInputRef?.click()">
-                <svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true">
-                    <path d="M4.5 3.5h7l4 4v9a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1Z"
-                        stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-                    <path d="M11.5 3.5v4h4" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-                    <circle cx="9.5" cy="11" r="2.6" stroke="currentColor" stroke-width="1.2" />
-                    <line x1="11.6" y1="13.1" x2="13.8" y2="15.3" stroke="currentColor" stroke-width="1.2"
-                        stroke-linecap="round" />
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor"
+                    stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6Z" />
+                    <path d="M14 2v6h6" />
+                    <circle cx="11.5" cy="14.5" r="2.5" />
+                    <path d="m13.4 16.4 1.9 1.9" />
                 </svg>
-                <span class="quick-actions__label">{{ t('quickActions.docAnalyze') }}</span>
             </button>
+            <span class="quick-actions__label">{{ t('quickActions.docAnalyze') }}</span>
         </div>
 
         <!-- 智能写作：模板选择后预填输入框 -->
         <div class="quick-actions__item-wrap" ref="writingWrapRef">
             <button type="button" class="quick-actions__item" :aria-label="t('quickActions.smartWriting')"
                 :title="t('quickActions.smartWriting')" @click="writingMenuVisible = !writingMenuVisible">
-                <svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true">
-                    <path d="M13.2 3.6 16.4 6.8 7.6 15.6 4 16.6l1-3.6 8.2-9.4Z" stroke="currentColor"
-                        stroke-width="1.2" stroke-linejoin="round" />
-                    <path d="M11.8 5 14.9 8.1" stroke="currentColor" stroke-width="1.2" />
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor"
+                    stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 20h9" />
+                    <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
                 </svg>
-                <span class="quick-actions__label">{{ t('quickActions.smartWriting') }}</span>
             </button>
+            <span class="quick-actions__label">{{ t('quickActions.smartWriting') }}</span>
             <transition name="qa-pop">
                 <div v-if="writingMenuVisible" class="quick-actions__menu" role="menu">
                     <button v-for="tpl in writingTemplates" :key="tpl.key" type="button"
@@ -44,27 +43,28 @@
         <div class="quick-actions__item-wrap">
             <button type="button" class="quick-actions__item" :aria-label="t('quickActions.webSummary')"
                 :title="t('quickActions.webSummary')" @click="$emit('prefill', t('quickActions.webSummaryPrompt'))">
-                <svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true">
-                    <path d="M8.4 11.6a2.6 2.6 0 1 1 3.6-3.6 2.6 2.6 0 0 1-3.6 3.6Z" stroke="currentColor"
-                        stroke-width="1.2" />
-                    <path d="m10.6 9.4 4.2-4.2M12.9 3.9l3.2 3.2M8.4 11.6 5 15" stroke="currentColor"
-                        stroke-width="1.2" stroke-linecap="round" />
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor"
+                    stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M3 12h18" />
+                    <path d="M12 3a14 14 0 0 1 3.5 9 14 14 0 0 1-3.5 9 14 14 0 0 1-3.5-9A14 14 0 0 1 12 3Z" />
                 </svg>
-                <span class="quick-actions__label">{{ t('quickActions.webSummary') }}</span>
             </button>
+            <span class="quick-actions__label">{{ t('quickActions.webSummary') }}</span>
         </div>
 
         <!-- 新建知识库：打开 KB 创建弹窗 -->
         <div class="quick-actions__item-wrap">
             <button type="button" class="quick-actions__item" :aria-label="t('quickActions.newKnowledgeBase')"
                 :title="t('quickActions.newKnowledgeBase')" @click="$emit('create-kb')">
-                <svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true">
-                    <path d="M10 4.2c-1.5-1.2-3.6-1.5-5.8-1v12.4c2.2-.5 4.3-.2 5.8 1 1.5-1.2 3.6-1.5 5.8-1V3.2c-2.2-.5-4.3-.2-5.8 1Z"
-                        stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-                    <path d="M10 4.2v12.4" stroke="currentColor" stroke-width="1.2" />
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor"
+                    stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 7v6" />
+                    <path d="M9 10h6" />
+                    <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a2.5 2.5 0 0 1 0-5H20" />
                 </svg>
-                <span class="quick-actions__label">{{ t('quickActions.newKnowledgeBase') }}</span>
             </button>
+            <span class="quick-actions__label">{{ t('quickActions.newKnowledgeBase') }}</span>
         </div>
     </div>
 </template>
@@ -173,7 +173,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick))
 
 .quick-actions__menu {
     position: absolute;
-    top: calc(100% + 30px);
+    top: calc(100% + 8px);
     left: 50%;
     transform: translateX(-50%);
     min-width: 140px;
