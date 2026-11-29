@@ -1,0 +1,566 @@
+# ============================================================================
+# 知澜 Zilan · 生产部署（PostgreSQL 主从 + Redis + Neo4j + MinIO + nginx）
+# ============================================================================
+#
+# 启动步骤：
+#   1) cp .env.prod.example .env       # 填好所有必填项
+#   2) ./scripts/build_frontend_dist.sh
+#   3) docker compose -f docker-compose.prod.yml up -d --build
+#   4) 扩容应用副本（读写分离 + nginx 负载均衡已就绪）：
+#        docker compose -f docker-compose.prod.yml up -d --scale app=3
+#
+# 公网入口：http://<主机公网IP>:8080
+#
+# 端口约定：宿主机 80 端口**不占用**，预留给其它用途；网关对外统一走 8080。
+# 容器内部 nginx 仍监听 80，由 compose 做 8080:80 映射，改宿主端口无需动 nginx。
+#
+# 与 docker-compose.yml 的区别：
+#   - PostgreSQL 一主一从（流复制），app 通过 DB_REPLICAS 启用读写分离
+#   - Redis 持久化，承载跨副本的流式会话与 asynq 队列
+#   - Neo4j 知识图谱
+#   - MinIO 共享对象存储（app 多副本时 local 存储会导致文件只落在一个副本）
+#   - nginx 边缘：反向代理 + 正向代理 + 负载均衡 + SSE
+#
+# ⚠️ 关键约束（务必理解）：
+#   1. Redis 只支持单实例（代码用 redis.NewClient / asynq.RedisClientOpt）。
+#      可用主从 + 连接字符串指向 VIP，但**不支持 sentinel/cluster 协议**。
+#   2. Neo4j 走官方驱动的 bolt://，未做集群路由，高可用需自备外部集群。
+#   3. 读写分离为异步复制：刚写入立即读可能读到旧数据。强一致读请放进事务
+#      （事务内强制走主库）。
+#   4. app 多副本时 STORAGE_TYPE 必须为 minio/s3 等共享存储，不能用 local。
+# ============================================================================
+
+x-app-common: &app-common
+  image: wechatopenai/weknora-app:${WEKNORA_VERSION:-latest}
+  build:
+    context: .
+    dockerfile: docker/Dockerfile.app
+    args:
+      APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
+      GOPROXY_ARG: ${GOPROXY_ARG:-https://goproxy.cn,direct}
+      PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+      NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+  restart: unless-stopped
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  networks:
+    - zilan
+
+services:
+  # ========================================================================
+  # 边缘网关：反向代理（对外 8080 → 容器 80）+ 正向代理（:3128）
+  # ========================================================================
+  edge:
+    image: nginx:1.30.3-alpine
+    container_name: zilan-edge
+    ports:
+      # 宿主机 8080 → 容器 80（应用入口）。宿主机 80 给落地首页（见下）。
+      - "${EDGE_HTTP_PORT:-8080}:80"
+      # 落地首页：宿主机 80 → 容器 8081（nginx 静态单文件，见 docker/nginx/nginx.conf）
+      - "${LANDING_HTTP_PORT:-80}:8081"
+      # 正向代理：仅放行私网来源（见 docker/nginx/nginx.conf 的 allow 列表）。
+      # 不需要时把下面一行注释掉，公网就完全无法访问 3128。
+      - "${EDGE_PROXY_PORT:-3128}:3128"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./landing:/usr/share/landing:ro
+      - nginx-logs:/var/log/nginx
+      # 接入 HTTPS 后挂载证书目录：
+      # - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      frontend:
+        condition: service_started
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - zilan
+
+  frontend:
+    image: wechatopenai/weknora-ui:${WEKNORA_VERSION:-latest}
+    build:
+      context: ./frontend
+    container_name: zilan-frontend
+    environment:
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      # 前端容器的 nginx 把 /api 转给 app；edge 已直连 app 处理 API，
+      # 这里保留配置以兼容直接访问前端容器的场景。
+      - APP_HOST=app
+      - APP_PORT=8080
+      - APP_SCHEME=http
+    expose:
+      - "80"
+    networks:
+      - zilan
+    restart: unless-stopped
+
+  # ========================================================================
+  # 应用（可水平扩容：docker compose up -d --scale app=N）
+  # ========================================================================
+  app:
+    <<: *app-common
+    # 不设 container_name / ports：多副本时容器名冲突，且应由 edge 统一暴露
+    expose:
+      - "8080"
+    volumes:
+      - data-files:/data/files
+      - docreader-tmp:/tmp/docreader:ro
+      - app-logs:/app/logs
+      - backup-data:/data/backups
+      - ./config/config.yaml:/app/config/config.yaml:ro
+      - ./config/builtin_models.yaml:/app/config/builtin_models.yaml:ro
+      - ./skills/preloaded:/app/skills/preloaded
+    environment:
+      # ---------- 运行时 ----------
+      - TZ=${TZ:-Asia/Shanghai}
+      - GIN_MODE=release
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LOG_PATH=/app/logs/zilan.log
+      - ZILAN_LOG_FORMAT=${ZILAN_LOG_FORMAT:-}
+      - LLM_DEBUG_LOG=${LLM_DEBUG_LOG:-false}
+      - WEKNORA_LANGUAGE=${WEKNORA_LANGUAGE:-}
+      - AUTO_MIGRATE=true
+      - AUTO_RECOVER_DIRTY=true
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      - FRONTEND_BASE_URL=${FRONTEND_BASE_URL:-}
+      - APP_EXTERNAL_URL=${APP_EXTERNAL_URL:-}
+
+      # ---------- 数据库：主库 + 只读副本（读写分离）----------
+      - DB_DRIVER=postgres
+      - DB_HOST=${DB_HOST:-postgres-primary}
+      - DB_PORT=${DB_PORT:-5432}
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_NAME=${DB_NAME}
+      # 公网/托管库要求 TLS 时改为 require / verify-full
+      - DB_SSLMODE=${DB_SSLMODE:-disable}
+      # 逗号分隔的只读副本地址；默认留空（不启用读副本）。
+      # ⚠️ ParadeDB Community 的 BM25 索引无法在 standby 上查询
+      #    （SQLSTATE 0A000，仅 Enterprise 支持），而关键词检索依赖 BM25。
+      #    因此只有在运行「关键词检索强制走主库」的镜像版本时，
+      #    才应设为 postgres-replica:5432 开启读副本分流。
+      #    注意用 ${DB_REPLICAS-...} 语义：${VAR:-default} 会把空串也替换成默认值。
+      - DB_REPLICAS=${DB_REPLICAS:-}
+      # 每条语句打印实际走主还是走从（调试用，生产默认关）
+      - DB_REPLICA_TRACE=${DB_REPLICA_TRACE:-false}
+      # 连接池：单副本承载全部读写，副本承载只读，按 CPU 与并发调
+      - DB_MAX_OPEN_CONNS=${DB_MAX_OPEN_CONNS:-50}
+      - DB_MAX_IDLE_CONNS=${DB_MAX_IDLE_CONNS:-10}
+      - DB_CONN_MAX_LIFETIME=${DB_CONN_MAX_LIFETIME:-10m}
+
+      # ---------- 向量检索：走 PostgreSQL(pgvector) ----------
+      - RETRIEVE_DRIVER=postgres
+      - MULTI_STORE_RETRIEVE_TIMEOUT_SEC=${MULTI_STORE_RETRIEVE_TIMEOUT_SEC:-}
+
+      # ---------- Redis：跨副本共享流式会话与任务队列 ----------
+      - STREAM_MANAGER_TYPE=redis
+      - REDIS_ADDR=${REDIS_ADDR:-redis:6379}
+      - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - REDIS_DB=${REDIS_DB:-0}
+      - WEKNORA_REDIS_NAMESPACE=${WEKNORA_REDIS_NAMESPACE:-}
+      - REDIS_USE_TLS=false
+
+      # ---------- 知识图谱 ----------
+      - NEO4J_ENABLE=${NEO4J_ENABLE:-true}
+      - NEO4J_URI=${NEO4J_URI:-bolt://neo4j:7687}
+      - NEO4J_USERNAME=${NEO4J_USERNAME:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD}
+
+      # ---------- 对象存储：多副本必须共享，故默认 MinIO ----------
+      - STORAGE_TYPE=${STORAGE_TYPE:-minio}
+      - LOCAL_STORAGE_BASE_DIR=/data/files
+      - MINIO_ENDPOINT=${MINIO_ENDPOINT:-minio:9000}
+      - MINIO_ACCESS_KEY_ID=${MINIO_ACCESS_KEY_ID}
+      - MINIO_SECRET_ACCESS_KEY=${MINIO_SECRET_ACCESS_KEY}
+      - MINIO_BUCKET_NAME=${MINIO_BUCKET_NAME:-zilan}
+      - MINIO_USE_SSL=false
+
+      # ---------- 解析服务 ----------
+      - DOCREADER_ADDR=docreader:50051
+      - DOCREADER_TRANSPORT=grpc
+      - GRPC_TLS_ENABLED=false
+      - GRPC_AUTH_TOKEN=${GRPC_AUTH_TOKEN:-}
+      - WEKNORA_DOCUMENT_PROCESS_TIMEOUT=${WEKNORA_DOCUMENT_PROCESS_TIMEOUT:-2h}
+      - WEKNORA_DOCREADER_CALL_TIMEOUT=${WEKNORA_DOCREADER_CALL_TIMEOUT:-30m}
+      - WEKNORA_HOUSEKEEPING_ENABLED=${WEKNORA_HOUSEKEEPING_ENABLED:-true}
+
+      # ---------- 安全 ----------
+      # 32 字节 AES 主密钥。丢失则所有已加密字段不可恢复。
+      - SYSTEM_AES_KEY=${SYSTEM_AES_KEY}
+      - JWT_SECRET=${JWT_SECRET}
+      - SSRF_WHITELIST=${SSRF_WHITELIST:-}
+      - SSRF_WHITELIST_EXTRA=${SSRF_WHITELIST_EXTRA:-minio}
+      - WEKNORA_TRUSTED_PROXIES=${WEKNORA_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
+      - WEKNORA_OUTBOUND_DIAL_TIMEOUT=${WEKNORA_OUTBOUND_DIAL_TIMEOUT:-}
+
+      # ---------- 账号与准入 ----------
+      - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-true}
+      - WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL=${WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL:-}
+      - WEKNORA_AUTH_DEFAULT_TENANT_MODE=${WEKNORA_AUTH_DEFAULT_TENANT_MODE:-create_personal}
+      - WEKNORA_TENANT_ENABLE_RBAC=${WEKNORA_TENANT_ENABLE_RBAC:-true}
+      - WEKNORA_TENANT_SELF_SERVICE_CREATION_ENABLED=${WEKNORA_TENANT_SELF_SERVICE_CREATION_ENABLED:-true}
+      - WEKNORA_TENANT_DEFAULT_STORAGE_QUOTA_GB=${WEKNORA_TENANT_DEFAULT_STORAGE_QUOTA_GB:-10}
+      - WEKNORA_INVITATION_TTL=${WEKNORA_INVITATION_TTL:-168h}
+      - WEKNORA_AUDIT_RETENTION_DAYS=${WEKNORA_AUDIT_RETENTION_DAYS:-90}
+      - WEKNORA_AUTH_EMAIL_PROVIDER=${WEKNORA_AUTH_EMAIL_PROVIDER:-log}
+      - WEKNORA_AUTH_EMAIL_SMTP_PRESET=${WEKNORA_AUTH_EMAIL_SMTP_PRESET:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_HOST=${WEKNORA_AUTH_EMAIL_SMTP_HOST:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_PORT=${WEKNORA_AUTH_EMAIL_SMTP_PORT:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_USERNAME=${WEKNORA_AUTH_EMAIL_SMTP_USERNAME:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_PASSWORD=${WEKNORA_AUTH_EMAIL_SMTP_PASSWORD:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_FROM=${WEKNORA_AUTH_EMAIL_SMTP_FROM:-}
+      - WEKNORA_AUTH_SMS_PROVIDER=${WEKNORA_AUTH_SMS_PROVIDER:-log}
+      - WEKNORA_AUTH_CAPTCHA_TYPE=${WEKNORA_AUTH_CAPTCHA_TYPE:-slider}
+      - WEKNORA_AUTH_CAPTCHA_LOGIN_REQUIRED=${WEKNORA_AUTH_CAPTCHA_LOGIN_REQUIRED:-true}
+
+      # ---------- 模型（火山方舟 Ark）----------
+      - LLM_BASE_URL=${LLM_BASE_URL:-https://ark.cn-beijing.volces.com/api/v3}
+      - LLM_API_KEY=${LLM_API_KEY}
+      - LLM_MODEL_NAME=${LLM_MODEL_NAME:-deepseek-v4-1-flash-261017}
+      - VLM_BASE_URL=${VLM_BASE_URL:-https://ark.cn-beijing.volces.com/api/v3}
+      - VLM_API_KEY=${VLM_API_KEY}
+      - VLM_MODEL_NAME=${VLM_MODEL_NAME:-deepseek-v4-1-flash-261017}
+      - EMBEDDING_BASE_URL=${EMBEDDING_BASE_URL:-https://ark.cn-beijing.volces.com/api/v3}
+      - EMBEDDING_API_KEY=${EMBEDDING_API_KEY}
+      - EMBEDDING_MODEL_NAME=${EMBEDDING_MODEL_NAME:-doubao-embedding-large-text-250515}
+      - EMBEDDING_DIMENSION=${EMBEDDING_DIMENSION:-2048}
+      - BUILTIN_MODELS_CONFIG=/app/config/builtin_models.yaml
+      - BATCH_EMBED_SIZE=${BATCH_EMBED_SIZE:-}
+      - VLM_HTTP_TIMEOUT_SECONDS=${VLM_HTTP_TIMEOUT_SECONDS:-600}
+
+      # ---------- 并发（多副本时按副本数折算总并发）----------
+      - CONCURRENCY_POOL_SIZE=${CONCURRENCY_POOL_SIZE:-10}
+      - WEKNORA_MODEL_MAX_CONCURRENCY=${WEKNORA_MODEL_MAX_CONCURRENCY:-32}
+      - WEKNORA_ASYNQ_CORE_CONCURRENCY=${WEKNORA_ASYNQ_CORE_CONCURRENCY:-8}
+      - WEKNORA_ASYNQ_POSTPROCESS_CONCURRENCY=${WEKNORA_ASYNQ_POSTPROCESS_CONCURRENCY:-4}
+      - WEKNORA_ASYNQ_ENRICHMENT_CONCURRENCY=${WEKNORA_ASYNQ_ENRICHMENT_CONCURRENCY:-12}
+      - WEKNORA_ASYNQ_MAINTENANCE_CONCURRENCY=${WEKNORA_ASYNQ_MAINTENANCE_CONCURRENCY:-4}
+      - WEKNORA_ASYNQ_SHARED_CONCURRENCY=${WEKNORA_ASYNQ_SHARED_CONCURRENCY:-6}
+      - WEKNORA_WIKI_ASYNQ_CONCURRENCY=${WEKNORA_WIKI_ASYNQ_CONCURRENCY:-8}
+      - WEKNORA_CHAT_ATTACHMENT_TTL_HOURS=${WEKNORA_CHAT_ATTACHMENT_TTL_HOURS:-24}
+      - WEKNORA_CHAT_ATTACHMENT_OCR_CONCURRENCY=${WEKNORA_CHAT_ATTACHMENT_OCR_CONCURRENCY:-8}
+      - WEKNORA_CHAT_ATTACHMENT_OCR_MAX_PAGES=${WEKNORA_CHAT_ATTACHMENT_OCR_MAX_PAGES:-8}
+
+      # ---------- Skills 沙箱 ----------
+      # 生产默认关闭；开启 docker 模式需把宿主 docker.sock 挂进来（有风险）
+      - WEKNORA_SANDBOX_MODE=${WEKNORA_SANDBOX_MODE:-disabled}
+
+      # ---------- 全链路追踪 ----------
+      - ZILAN_TRACE_ENABLED=${ZILAN_TRACE_ENABLED:-true}
+      - ZILAN_TRACE_SINK_PATH=/app/logs/trace
+      - ZILAN_TRACE_SAMPLE_RATE=${ZILAN_TRACE_SAMPLE_RATE:-0.2}
+      - ZILAN_TRACE_SLOW_REQUEST_MS=${ZILAN_TRACE_SLOW_REQUEST_MS:-1000}
+      - ZILAN_TRACE_SLOW_SQL_MS=${ZILAN_TRACE_SLOW_SQL_MS:-200}
+      - ZILAN_TRACE_MEMORY_TRACES=${ZILAN_TRACE_MEMORY_TRACES:-500}
+      - ZILAN_TRACE_MAX_SPANS=${ZILAN_TRACE_MAX_SPANS:-4000}
+      - ZILAN_TRACE_SQL_TEXT=${ZILAN_TRACE_SQL_TEXT:-true}
+      - ZILAN_TRACE_SKIP_PATHS=/assets/,/health,/favicon.ico,/swagger/
+      - ZILAN_TRACE_STDOUT=false
+
+      # ---------- 备份 ----------
+      - WEKNORA_BACKUP_ENABLED=${WEKNORA_BACKUP_ENABLED:-false}
+      - WEKNORA_BACKUP_STORAGE_PROVIDER=local
+      - WEKNORA_BACKUP_STORAGE_LOCAL_PATH=/data/backups
+      - WEKNORA_BACKUP_SCHEDULE=${WEKNORA_BACKUP_SCHEDULE:-0 0 3 * * *}
+      - WEKNORA_BACKUP_RETENTION_DAILY=${WEKNORA_BACKUP_RETENTION_DAILY:-7}
+      - WEKNORA_BACKUP_RETENTION_WEEKLY=${WEKNORA_BACKUP_RETENTION_WEEKLY:-4}
+      - WEKNORA_BACKUP_RETENTION_MONTHLY=${WEKNORA_BACKUP_RETENTION_MONTHLY:-6}
+      - WEKNORA_BACKUP_COMPRESSION=${WEKNORA_BACKUP_COMPRESSION:-gzip}
+      - WEKNORA_BACKUP_ENCRYPT=${WEKNORA_BACKUP_ENCRYPT:-false}
+      - WEKNORA_BACKUP_PRE_DELETE_SNAPSHOT=${WEKNORA_BACKUP_PRE_DELETE_SNAPSHOT:-true}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # 迁移 + 内置模型写入需要时间，给足冷启动窗口
+      start_period: 120s
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      postgres-replica:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      docreader:
+        condition: service_healthy
+
+  # ========================================================================
+  # 解析服务
+  # ========================================================================
+  docreader:
+    image: wechatopenai/weknora-docreader:${WEKNORA_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.docreader
+      args:
+        # 注意：docreader 的 Dockerfile 用 sed 直接替换 "http://deb.debian.org"，
+        # 因此这里必须带协议头，否则会拼出非法 URI 导致 apt 全挂。
+        APT_MIRROR: ${APT_MIRROR_DEBIAN:-http://mirrors.aliyun.com}
+        # PyPI：清华源同步最完整（阿里镜像常缺包，uv 会回退 pypi.org 直连导致长时间卡死）。
+        # 速度问题由 Dockerfile 里的 UV_CONCURRENT_DOWNLOADS=8 控制，压并发后单流更快。
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+        PIP_TRUSTED_HOST: ${PIP_TRUSTED_HOST:-pypi.tuna.tsinghua.edu.cn}
+    container_name: zilan-docreader
+    expose:
+      - "50051"
+    volumes:
+      - docreader-tmp:/tmp/docreader
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - DOCREADER_IMAGE_OUTPUT_DIR=/tmp/docreader
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      - SSRF_WHITELIST=${SSRF_WHITELIST:-}
+      - GRPC_TLS_ENABLED=false
+      - GRPC_AUTH_TOKEN=${GRPC_AUTH_TOKEN:-}
+      - DOCREADER_GRPC_MAX_WORKERS=${DOCREADER_GRPC_MAX_WORKERS:-4}
+      - DOCREADER_GRPC_MAX_FILE_SIZE_MB=${DOCREADER_GRPC_MAX_FILE_SIZE_MB:-${MAX_FILE_SIZE_MB:-50}}
+      - DOCREADER_GRPC_PORT=50051
+      - DOCREADER_MARKITDOWN_MAX_WORKERS=${DOCREADER_MARKITDOWN_MAX_WORKERS:-1}
+      - DOCREADER_EXTERNAL_HTTP_PROXY=${DOCREADER_EXTERNAL_HTTP_PROXY:-}
+      - DOCREADER_EXTERNAL_HTTPS_PROXY=${DOCREADER_EXTERNAL_HTTPS_PROXY:-}
+      - DOCREADER_PARSE_MEMORY_MB=${DOCREADER_PARSE_MEMORY_MB:-4096}
+      - DOCREADER_PARSE_TIME_LIMIT_SECONDS=${DOCREADER_PARSE_TIME_LIMIT_SECONDS:-0}
+      - DOCREADER_ODL_HYBRID=${DOCREADER_ODL_HYBRID:-off}
+      - DOCREADER_PDF_RENDER_MAX_WORKERS=${DOCREADER_PDF_RENDER_MAX_WORKERS:-2}
+      - DOCREADER_PDF_RENDER_PARALLELISM=${DOCREADER_PDF_RENDER_PARALLELISM:-}
+      - DOCREADER_PDF_RENDER_DPI=${DOCREADER_PDF_RENDER_DPI:-200}
+      - DOCREADER_PDF_JPEG_QUALITY=${DOCREADER_PDF_JPEG_QUALITY:-85}
+      - DOCREADER_PDF_RENDER_MAX_EDGE=${DOCREADER_PDF_RENDER_MAX_EDGE:-2000}
+      - DOCREADER_PDF_FORCE_SCANNED=${DOCREADER_PDF_FORCE_SCANNED:-false}
+      - DOCREADER_PDF_SCAN_IMAGE_RATIO=${DOCREADER_PDF_SCAN_IMAGE_RATIO:-}
+      - DOCREADER_PDF_SCAN_MIN_CHARS=${DOCREADER_PDF_SCAN_MIN_CHARS:-}
+      - DOCREADER_PDF_SANITIZE_TEXT=${DOCREADER_PDF_SANITIZE_TEXT:-true}
+      - DOCREADER_PDF_STRIP_CHART_DEBRIS=${DOCREADER_PDF_STRIP_CHART_DEBRIS:-true}
+      - DOCREADER_PDF_RENDER_VECTOR_FIGURES=${DOCREADER_PDF_RENDER_VECTOR_FIGURES:-true}
+      - DOCREADER_PDF_SOURCE_BOXES=${DOCREADER_PDF_SOURCE_BOXES:-true}
+      - DOCREADER_PDF_PAGE_CLASSES_LIMIT=${DOCREADER_PDF_PAGE_CLASSES_LIMIT:-200}
+      - DOCREADER_PREPROCESS_MODE=${DOCREADER_PREPROCESS_MODE:-off}
+      - DOCREADER_PREPROCESS_DENOISE_ENABLED=${DOCREADER_PREPROCESS_DENOISE_ENABLED:-false}
+      - DOCREADER_PREPROCESS_DESKEW_ENABLED=${DOCREADER_PREPROCESS_DESKEW_ENABLED:-false}
+      - DOCREADER_PREPROCESS_CONTRAST_ENABLED=${DOCREADER_PREPROCESS_CONTRAST_ENABLED:-false}
+      - DOCREADER_PREPROCESS_PAD=${DOCREADER_PREPROCESS_PAD:-0.015}
+    healthcheck:
+      test: ["CMD", "grpc_health_probe", "-addr=localhost:50051"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    networks:
+      - zilan
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # ========================================================================
+  # PostgreSQL 主库（流复制源）
+  # ========================================================================
+  postgres-primary:
+    # paradedb 基于 pg17，自带 pgvector 与全文检索扩展，供 RETRIEVE_DRIVER=postgres
+    image: paradedb/paradedb:v0.22.2-pg17
+    container_name: zilan-postgres-primary
+    environment:
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_DB=${DB_NAME}
+      - REPLICATION_USER=${REPLICATION_USER:-repl_user}
+      - REPLICATION_PASSWORD=${REPLICATION_PASSWORD}
+      # 复制必需的 WAL 级别与发送进程数
+      - POSTGRES_INITDB_ARGS=--data-checksums
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
+      # 同步复制 + remote_apply：写事务提交时主库会等待至少一个副本「应用」完 WAL，
+      # 保证「写完立刻读副本」能看到自己的写入（读己之写）。
+      # 代价是同机房内每次提交多 1~2ms；换来的是读写分离不会出现
+      # 「刚创建的资源/知识库在副本上查不到」这类 404/500。
+      # 若副本长时间离线，写入会等待副本重连（运维可临时移除 synchronous_standby_names）。
+      - -c
+      - synchronous_commit=remote_apply
+      - -c
+      - "synchronous_standby_names=*"
+    volumes:
+      - pg-primary-data:/var/lib/postgresql/data
+      # 首次初始化时创建复制账号并放行 replication 连接
+      - ./docker/postgres/primary/init-replication.sh:/docker-entrypoint-initdb.d/10-init-replication.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - zilan
+    restart: unless-stopped
+
+  # ========================================================================
+  # PostgreSQL 只读副本（承担 SELECT 流量）
+  # ========================================================================
+  postgres-replica:
+    image: paradedb/paradedb:v0.22.2-pg17
+    container_name: zilan-postgres-replica
+    environment:
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_DB=${DB_NAME}
+      - PGDATA=/var/lib/postgresql/data
+      - PRIMARY_HOST=postgres-primary
+      - PRIMARY_PORT=5432
+      - REPLICATION_USER=${REPLICATION_USER:-repl_user}
+      - REPLICATION_PASSWORD=${REPLICATION_PASSWORD}
+    # 覆盖镜像默认 entrypoint：首次启动先 pg_basebackup，再以 standby 身份启动
+    entrypoint: ["/bin/bash", "/opt/replica/entrypoint-replica.sh"]
+    volumes:
+      - pg-replica-data:/var/lib/postgresql/data
+      - ./docker/postgres/replica/entrypoint-replica.sh:/opt/replica/entrypoint-replica.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME} && test -f /var/lib/postgresql/data/standby.signal"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    networks:
+      - zilan
+    restart: unless-stopped
+
+  # ========================================================================
+  # Redis：跨副本的流式会话（STREAM_MANAGER_TYPE=redis）与 asynq 队列
+  # ========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: zilan-redis
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"          # AOF：进程重启不丢队列与进行中的会话事件
+      - --appendfsync
+      - everysec
+      - --requirepass
+      - ${REDIS_PASSWORD}
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-1gb}
+      - --maxmemory-policy
+      - noeviction    # 队列数据不能被淘汰，满了宁可写入失败
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - zilan
+    restart: unless-stopped
+
+  # ========================================================================
+  # Neo4j：知识图谱
+  # ========================================================================
+  neo4j:
+    image: neo4j:5-community
+    container_name: zilan-neo4j
+    environment:
+      - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD}
+      - NEO4J_server_memory_heap_initial__size=${NEO4J_HEAP_INIT:-1G}
+      - NEO4J_server_memory_heap_max__size=${NEO4J_HEAP_MAX:-2G}
+      - NEO4J_server_memory_pagecache_size=${NEO4J_PAGECACHE:-1G}
+      - NEO4J_dbms_security_procedures_unrestricted=apoc.*
+    volumes:
+      - neo4j-data:/data
+      - neo4j-logs:/logs
+      # APOC 插件（图谱服务的删除/批量写入依赖 apoc.periodic.iterate）。
+      # neo4j:5-community 镜像不带 APOC，需自备 jar；见 docker/neo4j/plugins/README.txt。
+      - ./docker/neo4j/plugins:/var/lib/neo4j/plugins
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:7474 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    networks:
+      - zilan
+    restart: unless-stopped
+
+  # ========================================================================
+  # MinIO：共享对象存储（app 多副本必需）
+  # ========================================================================
+  minio:
+    image: minio/minio:latest
+    container_name: zilan-minio
+    command: server /data --console-address ":9001"
+    environment:
+      - MINIO_ROOT_USER=${MINIO_ACCESS_KEY_ID}
+      - MINIO_ROOT_PASSWORD=${MINIO_SECRET_ACCESS_KEY}
+      # 国内加速：MinIO 默认会访问公共更新检查，内网可关掉
+      - MINIO_UPDATE=off
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      # minio/minio 镜像自 2023 起不再内置 mc，原 `mc ready local` 必然失败。
+      # 用镜像自带的 curl 探活 HTTP 健康端点。
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    networks:
+      - zilan
+    restart: unless-stopped
+
+  # 一次性任务：创建 bucket（已存在则忽略）
+  minio-init:
+    image: minio/mc:latest
+    container_name: zilan-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      - MC_AK=${MINIO_ACCESS_KEY_ID}
+      - MC_SK=${MINIO_SECRET_ACCESS_KEY}
+      - MC_BUCKET=${MINIO_BUCKET_NAME:-zilan}
+    # 用 $$ 转义，避免 compose 在解析阶段就把凭据写进配置；实际由容器内 sh 展开
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 \"$$MC_AK\" \"$$MC_SK\" &&
+      mc mb --ignore-existing local/$$MC_BUCKET &&
+      echo '[minio-init] bucket ready:' $$MC_BUCKET
+      "
+    networks:
+      - zilan
+    restart: "no"
+
+networks:
+  zilan:
+    driver: bridge
+
+volumes:
+  # 主库数据：⚠️ 唯一的关系数据真相来源，必须纳入宿主机定期快照
+  pg-primary-data:
+  # 副本数据：可随时删除重建（会重新拉取全量）
+  pg-replica-data:
+  redis-data:
+  neo4j-data:
+  neo4j-logs:
+  minio-data:
+  data-files:
+  docreader-tmp:
+  app-logs:
+  backup-data:
+  nginx-logs:

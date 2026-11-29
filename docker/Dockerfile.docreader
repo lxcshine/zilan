@@ -3,11 +3,27 @@
 # =========================
 FROM python:3.10.18-bookworm AS builder
 
-ARG APT_MIRROR=""
+ARG APT_MIRROR="http://mirrors.aliyun.com"
 RUN if [ -n "$APT_MIRROR" ]; then \
         sed -i "s@http://deb.debian.org@${APT_MIRROR}@g" /etc/apt/sources.list.d/debian.sources && \
         sed -i "s@http://security.debian.org@${APT_MIRROR}@g" /etc/apt/sources.list.d/debian.sources; \
     fi
+
+# pip / uv 国内源（清华 TUNA）。uv 默认直连 PyPI，必须显式指定索引，
+# 否则 uv sync 仍会走境外网络。
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn
+ENV PIP_INDEX_URL=${PIP_INDEX_URL}
+ENV PIP_TRUSTED_HOST=${PIP_TRUSTED_HOST}
+ENV UV_DEFAULT_INDEX=${PIP_INDEX_URL}
+ENV UV_INDEX_URL=${PIP_INDEX_URL}
+ENV UV_INSECURE_HOST=${PIP_TRUSTED_HOST}
+# 清华源在国内偶发慢速/断流，uv 默认 30s 超时会直接失败（trafilatura 等大包）。
+# 放宽超时但限制并发：uv 默认并发数十个请求，会被镜像站限速到几十 KB/s；
+# 压到 8 并发后单流速度反而更高，整体明显更快。
+ENV UV_HTTP_TIMEOUT=300
+ENV UV_HTTP_RETRIES=5
+ENV UV_CONCURRENT_DOWNLOADS=8
 
 WORKDIR /app
 
@@ -56,17 +72,42 @@ RUN if [ -z "$TARGETARCH" ]; then \
         chmod +x /usr/local/bin/protoc && \
         rm -f /app/${PROTOC_PACKAGE}; \
     else \
-        echo "未发现本地protoc安装包，将进行在线安装"; \
-        curl -LO https://github.com/protocolbuffers/protobuf/releases/download/v3.19.4/${PROTOC_PACKAGE} && \
-        unzip -o ${PROTOC_PACKAGE} -d /usr/local && \
-        chmod +x /usr/local/bin/protoc && \
-        rm -f ${PROTOC_PACKAGE}; \
+        echo "未发现本地protoc安装包，将从国内镜像在线安装"; \
+        ok=0; \
+        for base in \
+            "https://registry.npmmirror.com/-/binary/protobuf/v3.19.4" \
+            "https://ghfast.top/https://github.com/protocolbuffers/protobuf/releases/download/v3.19.4" \
+            "https://gh-proxy.com/https://github.com/protocolbuffers/protobuf/releases/download/v3.19.4" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v3.19.4" ; do \
+            echo "尝试下载 ${base}/${PROTOC_PACKAGE}"; \
+            if curl -fL --connect-timeout 10 --max-time 300 -o "${PROTOC_PACKAGE}" "${base}/${PROTOC_PACKAGE}"; then \
+                ok=1; break; \
+            fi; \
+            rm -f "${PROTOC_PACKAGE}"; \
+        done; \
+        if [ "$ok" = "1" ]; then \
+            unzip -o ${PROTOC_PACKAGE} -d /usr/local && \
+            chmod +x /usr/local/bin/protoc && \
+            rm -f ${PROTOC_PACKAGE}; \
+        else \
+            echo "WARN: protoc 下载失败，跳过（proto 代码由镜像内 grpc_tools 生成，不依赖系统 protoc）"; \
+        fi; \
     fi
 
 # 复制依赖文件
+# 用 --frozen 而非 --locked：上游 uv.lock 与 pyproject 在版本校验上常有漂移
+# （uv 升级后要求更新 lock），--locked 会直接失败；--frozen 按现有 lock 安装，
+# 不联网重解析，更适合离线/国内网络构建。
 COPY docreader/pyproject.toml docreader/uv.lock ./
-RUN pip install uv --break-system-packages && \
-    python -m uv sync --locked --no-dev
+# 依赖安装策略：uv 只负责从 lock 导出 requirements，真正的下载交给 pip。
+# 原因：实测 uv sync 在本机网络下会卡在高并发下载（>30 分钟零进展、CPU 空转），
+# 而同一容器内 pip 单流下载清华源稳定在 1MB/s 以上。语义等价（同一份 lock 的固定版本）。
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install uv --break-system-packages && \
+    python -m uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/requirements.txt && \
+    python -m venv /app/.venv && \
+    /app/.venv/bin/python -m pip install --upgrade pip && \
+    /app/.venv/bin/python -m pip install -r /tmp/requirements.txt
 
 # 复制源代码和生成脚本
 COPY docreader docreader
@@ -81,7 +122,7 @@ RUN chmod +x docreader/scripts/generate_proto.sh && \
 # =========================
 FROM python:3.10.18-bookworm AS runner
 
-ARG APT_MIRROR=""
+ARG APT_MIRROR="http://mirrors.aliyun.com"
 RUN if [ -n "$APT_MIRROR" ]; then \
         sed -i "s@http://deb.debian.org@${APT_MIRROR}@g" /etc/apt/sources.list.d/debian.sources && \
         sed -i "s@http://security.debian.org@${APT_MIRROR}@g" /etc/apt/sources.list.d/debian.sources; \
@@ -132,7 +173,18 @@ RUN if [ -z "$TARGETARCH" ]; then \
         "arm") ARCH="arm" ;; \
         *) echo "Unsupported architecture: $TARGETARCH" && exit 1 ;; \
     esac && \
-    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-${ARCH} && \
+    ok=0 && \
+    for base in \
+        "https://ghfast.top/https://github.com/grpc-ecosystem/grpc-health-probe/releases/download" \
+        "https://gh-proxy.com/https://github.com/grpc-ecosystem/grpc-health-probe/releases/download" \
+        "https://github.com/grpc-ecosystem/grpc-health-probe/releases/download" ; do \
+        echo "尝试下载 ${base}/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-${ARCH}"; \
+        if wget -q -T 30 -O /bin/grpc_health_probe "${base}/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-${ARCH}"; then \
+            ok=1; break; \
+        fi; \
+        rm -f /bin/grpc_health_probe; \
+    done && \
+    if [ "$ok" != "1" ]; then echo "ERROR: grpc_health_probe 下载失败"; exit 1; fi && \
     chmod +x /bin/grpc_health_probe
 
 # 从构建阶段复制已安装的依赖和生成的代码
@@ -142,8 +194,12 @@ ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
 COPY --from=builder /usr/local/bin /usr/local/bin
 
-# 安装 Playwright 浏览器（网页解析）
-RUN python -m playwright install webkit
+# 安装 Playwright 浏览器（网页解析）。默认走 npmmirror 国内镜像，
+# 直连 Playwright CDN 在国内基本不可用；下载失败仅告警，不阻断镜像构建。
+ARG PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright
+ENV PLAYWRIGHT_DOWNLOAD_HOST=${PLAYWRIGHT_DOWNLOAD_HOST}
+RUN timeout 1200 python -m playwright install webkit \
+        || echo "WARN: playwright webkit 下载失败，网页解析能力不可用"
 RUN python -m playwright install-deps webkit
 
 COPY docreader/pyproject.toml docreader/uv.lock ./
@@ -156,4 +212,6 @@ RUN mkdir -p /tmp/docreader
 EXPOSE 50051
 
 # 直接运行 Python 服务（日志输出到 stdout/stderr）
-CMD ["uv", "run", "-m", "docreader.main"]
+# 不用 `uv run`：它启动时会重新校验/同步项目环境，断网或镜像源慢时会卡住；
+# 依赖已在构建期装进 /app/.venv，直接调用 venv 的 python 即可。
+CMD ["python", "-m", "docreader.main"]

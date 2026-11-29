@@ -1,0 +1,324 @@
+# ============================================================================
+# 知澜 Zilan · Lite 单机部署（SQLite，无需 PostgreSQL / Redis / Neo4j）
+# ============================================================================
+#
+# 适用场景：个人 / 小团队 / 虚拟机单机部署，追求最少依赖与最低资源占用。
+#
+# 与标准版（docker-compose.yml）的区别：
+#   - 只有 3 个容器：frontend + app + docreader
+#   - 关系库与向量检索都用 SQLite（同一个文件），全文检索走 FTS5
+#   - 流式会话用进程内内存管理，异步任务用进程内执行器（不依赖 Redis）
+#   - 不启用知识图谱（Neo4j）
+#
+# ⚠️ 这是**独立完整**的编排文件，不是 override。用 -f 指定它替代默认文件：
+#
+#   # 1) 准备配置
+#   cp .env.example .env
+#   #    编辑 .env：至少设置 SYSTEM_AES_KEY（32 字节）与 JWT_SECRET
+#
+#   # 2) 构建前端静态产物（frontend 镜像需要 dist/）
+#   ./scripts/build_frontend_dist.sh
+#
+#   # 3) 启动（首次需 --build；镜像已发布则可去掉 --build 直接 pull）
+#   docker compose -f docker-compose.lite.yml up -d --build
+#
+#   # 4) 查看状态与日志
+#   docker compose -f docker-compose.lite.yml ps
+#   docker compose -f docker-compose.lite.yml logs -f app
+#
+# 访问：http://<主机IP>:${FRONTEND_PORT:-8080}
+#
+# ⚠️ 单机限制（务必知悉）：
+#   - SQLite 写并发为 1，app 只能单副本运行，**不能横向扩容**
+#   - 内存流管理与进程内任务队列意味着**进程重启会丢失进行中的会话与任务**
+#   - 需要多副本 / 高可用 / 知识图谱时，请改用标准版 docker-compose.yml
+#
+# ⚠️ 镜像要求：app 镜像必须带 `-tags sqlite_fts5` 编译，否则建 FTS5 虚拟表
+#    会报 "no such module: fts5"。本仓库 Makefile 的 build-prod 已带该 tag。
+# ============================================================================
+
+services:
+  frontend:
+    image: wechatopenai/weknora-ui:${WEKNORA_VERSION:-latest}
+    # 需要 frontend/dist —— 先执行 ./scripts/build_frontend_dist.sh
+    build:
+      context: ./frontend
+    container_name: Zilan-lite-frontend
+    ports:
+      # 宿主机 8080 → 容器 80。宿主机 80 端口不占用，预留给其它服务。
+      - "${FRONTEND_PORT:-8080}:80"
+    environment:
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      - APP_HOST=app
+      - APP_PORT=8080
+      - APP_SCHEME=http
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - zilan-lite
+    restart: unless-stopped
+
+  app:
+    image: wechatopenai/weknora-app:${WEKNORA_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.app
+      args:
+        APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
+        GOPROXY_ARG: ${GOPROXY_ARG:-https://goproxy.cn,direct}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+    container_name: Zilan-lite-app
+    ports:
+      # 直连后端端口，仅用于调试；站点统一入口是 frontend 的 8080。
+      # 默认 8081 是为了不和 frontend 的宿主机 8080 冲突。
+      - "${APP_PORT:-8081}:8080"
+    volumes:
+      # SQLite 数据库文件（关系数据 + 向量/全文索引都在这一个文件里）
+      - lite-db:/data/db
+      # 上传文件与解析产物
+      - lite-files:/data/files
+      # 应用日志 + 全链路追踪 JSONL
+      - lite-logs:/app/logs
+      # 本地备份目录
+      - lite-backups:/data/backups
+      # docreader 产出的页图（只读共享）
+      - lite-docreader-tmp:/tmp/docreader:ro
+      - ./config/config.yaml:/app/config/config.yaml
+      - ./skills/preloaded:/app/skills/preloaded
+      # 声明式内置模型（可选）：复制 config/builtin_models.yaml.example 后启用
+      # - ./config/builtin_models.yaml:/app/config/builtin_models.yaml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    # 注意：这里刻意**不用 env_file 注入 .env 全文**，而是显式列举。
+    # 原因是 .env.example 默认面向标准版（DB_DRIVER=postgres、
+    # RETRIEVE_DRIVER=postgres、REDIS_ADDR=redis:6379），若整份注入会覆盖
+    # 下面的 Lite 关键开关，导致 app 去连不存在的 postgres/redis 而启动失败。
+    #
+    # .env 里的值依然生效：Compose 默认会读项目目录下的 .env 做 ${VAR} 插值，
+    # 所以下方 ${SYSTEM_AES_KEY:-} / ${JWT_SECRET:-} 等会取到 .env 的配置；
+    # 而 DB_DRIVER / RETRIEVE_DRIVER 等 Lite 开关是写死的字面量，不会被覆盖。
+    environment:
+      # ========== Lite 核心开关（不要改动，改了就不是 Lite 部署）==========
+      - DB_DRIVER=sqlite
+      - DB_PATH=/data/db/zilan.db
+      - RETRIEVE_DRIVER=sqlite
+      - STREAM_MANAGER_TYPE=memory
+      - STORAGE_TYPE=local
+      - LOCAL_STORAGE_BASE_DIR=/data/files
+      # 空字符串 = 不连 Redis，走进程内任务执行器与并发治理
+      - REDIS_ADDR=
+      - NEO4J_ENABLE=false
+      # 单机无 Docker-in-Docker，Skills 沙箱默认关闭；
+      # 需要执行 Skills 时改 local（在 app 容器内直接跑，需自行评估风险）
+      - WEKNORA_SANDBOX_MODE=${WEKNORA_SANDBOX_MODE:-disabled}
+      - WEKNORA_SANDBOX_TIMEOUT=${WEKNORA_SANDBOX_TIMEOUT:-60}
+
+      # ========== 运行时基础 ==========
+      - TZ=${TZ:-Asia/Shanghai}
+      - GIN_MODE=${GIN_MODE:-release}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      # 建议开启文件日志：该目录已挂载 lite-logs 卷
+      - LOG_PATH=${LOG_PATH:-/app/logs/zilan.log}
+      - ZILAN_LOG_FORMAT=${ZILAN_LOG_FORMAT:-}
+      - LLM_DEBUG_LOG=${LLM_DEBUG_LOG:-false}
+      - WEKNORA_LANGUAGE=${WEKNORA_LANGUAGE:-}
+      - AUTO_MIGRATE=true
+      - AUTO_RECOVER_DIRTY=true
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      - CONCURRENCY_POOL_SIZE=${CONCURRENCY_POOL_SIZE:-5}
+      - FRONTEND_BASE_URL=${FRONTEND_BASE_URL:-}
+      - APP_EXTERNAL_URL=${APP_EXTERNAL_URL:-}
+
+      # ========== 安全（生产必须显式设置）==========
+      # AES-256 主密钥，必须 32 字节。用于加密模型 API key、数据源凭据等。
+      # 丢失则所有已加密字段不可恢复。生成：openssl rand -base64 32 | head -c 32
+      - SYSTEM_AES_KEY=${SYSTEM_AES_KEY:-}
+      - JWT_SECRET=${JWT_SECRET:-}
+      - SSRF_WHITELIST=${SSRF_WHITELIST:-}
+      - SSRF_WHITELIST_EXTRA=${SSRF_WHITELIST_EXTRA:-}
+      - WEKNORA_OUTBOUND_DIAL_TIMEOUT=${WEKNORA_OUTBOUND_DIAL_TIMEOUT:-}
+
+      # ========== 认证 / 工作区 ==========
+      - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-false}
+      - WEKNORA_AUTH_DEFAULT_TENANT_MODE=${WEKNORA_AUTH_DEFAULT_TENANT_MODE:-create_personal}
+      - WEKNORA_TENANT_SELF_SERVICE_CREATION_ENABLED=${WEKNORA_TENANT_SELF_SERVICE_CREATION_ENABLED:-true}
+      - WEKNORA_TENANT_ENABLE_RBAC=${WEKNORA_TENANT_ENABLE_RBAC:-true}
+      - WEKNORA_TENANT_DEFAULT_STORAGE_QUOTA_GB=${WEKNORA_TENANT_DEFAULT_STORAGE_QUOTA_GB:-10}
+      - WEKNORA_INVITATION_TTL=${WEKNORA_INVITATION_TTL:-168h}
+      - WEKNORA_AUDIT_RETENTION_DAYS=${WEKNORA_AUDIT_RETENTION_DAYS:-90}
+      - WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL=${WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL:-}
+      # 验证码通道：默认 log（只写日志不真发信），单机调试足够
+      - WEKNORA_AUTH_EMAIL_PROVIDER=${WEKNORA_AUTH_EMAIL_PROVIDER:-log}
+      - WEKNORA_AUTH_EMAIL_SMTP_PRESET=${WEKNORA_AUTH_EMAIL_SMTP_PRESET:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_HOST=${WEKNORA_AUTH_EMAIL_SMTP_HOST:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_PORT=${WEKNORA_AUTH_EMAIL_SMTP_PORT:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_USERNAME=${WEKNORA_AUTH_EMAIL_SMTP_USERNAME:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_PASSWORD=${WEKNORA_AUTH_EMAIL_SMTP_PASSWORD:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_FROM=${WEKNORA_AUTH_EMAIL_SMTP_FROM:-}
+      - WEKNORA_AUTH_SMS_PROVIDER=${WEKNORA_AUTH_SMS_PROVIDER:-log}
+      - WEKNORA_AUTH_CAPTCHA_TYPE=${WEKNORA_AUTH_CAPTCHA_TYPE:-slider}
+      - WEKNORA_AUTH_CAPTCHA_LOGIN_REQUIRED=${WEKNORA_AUTH_CAPTCHA_LOGIN_REQUIRED:-true}
+
+      # ========== 解析服务 ==========
+      - DOCREADER_ADDR=docreader:50051
+      - DOCREADER_TRANSPORT=grpc
+      - GRPC_TLS_ENABLED=false
+      - GRPC_AUTH_TOKEN=${GRPC_AUTH_TOKEN:-}
+      # 大扫描件解析耗时长，超时按需放宽（须小于 DOCUMENT_PROCESS_TIMEOUT）
+      - WEKNORA_DOCREADER_CALL_TIMEOUT=${WEKNORA_DOCREADER_CALL_TIMEOUT:-30m}
+      - WEKNORA_DOCUMENT_PROCESS_TIMEOUT=${WEKNORA_DOCUMENT_PROCESS_TIMEOUT:-2h}
+      # 巡检回收卡死任务；时区误杀已修复，保持开启
+      - WEKNORA_HOUSEKEEPING_ENABLED=${WEKNORA_HOUSEKEEPING_ENABLED:-true}
+
+      # ========== 模型与并发 ==========
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - OLLAMA_OPTIONAL=${OLLAMA_OPTIONAL:-true}
+      - BUILTIN_MODELS_CONFIG=${BUILTIN_MODELS_CONFIG:-}
+      - BATCH_EMBED_SIZE=${BATCH_EMBED_SIZE:-}
+      - VLM_HTTP_TIMEOUT_SECONDS=${VLM_HTTP_TIMEOUT_SECONDS:-600}
+      # 单机资源有限，并发默认比标准版更保守
+      - WEKNORA_MODEL_MAX_CONCURRENCY=${WEKNORA_MODEL_MAX_CONCURRENCY:-8}
+      - WEKNORA_ASYNQ_CORE_CONCURRENCY=${WEKNORA_ASYNQ_CORE_CONCURRENCY:-4}
+      - WEKNORA_ASYNQ_POSTPROCESS_CONCURRENCY=${WEKNORA_ASYNQ_POSTPROCESS_CONCURRENCY:-1}
+      - WEKNORA_ASYNQ_ENRICHMENT_CONCURRENCY=${WEKNORA_ASYNQ_ENRICHMENT_CONCURRENCY:-4}
+      - WEKNORA_ASYNQ_MAINTENANCE_CONCURRENCY=${WEKNORA_ASYNQ_MAINTENANCE_CONCURRENCY:-2}
+      - WEKNORA_WIKI_ASYNQ_CONCURRENCY=${WEKNORA_WIKI_ASYNQ_CONCURRENCY:-4}
+      - WEKNORA_CHAT_ATTACHMENT_TTL_HOURS=${WEKNORA_CHAT_ATTACHMENT_TTL_HOURS:-24}
+      - WEKNORA_CHAT_ATTACHMENT_OCR_CONCURRENCY=${WEKNORA_CHAT_ATTACHMENT_OCR_CONCURRENCY:-4}
+      - WEKNORA_CHAT_ATTACHMENT_OCR_MAX_PAGES=${WEKNORA_CHAT_ATTACHMENT_OCR_MAX_PAGES:-8}
+      - IMAGE_HOST_KEEP_URL=${IMAGE_HOST_KEEP_URL:-}
+
+      # ========== 全链路耗时与数据库操作追踪 ==========
+      # 每个请求的分段耗时 + TTFB + 每条 SQL 的耗时/表名/行数/错误。
+      # 查询：GET /api/v1/system/admin/traces（需超管）
+      - ZILAN_TRACE_ENABLED=${ZILAN_TRACE_ENABLED:-true}
+      - ZILAN_TRACE_SINK_PATH=${ZILAN_TRACE_SINK_PATH:-/app/logs/trace}
+      - ZILAN_TRACE_SAMPLE_RATE=${ZILAN_TRACE_SAMPLE_RATE:-1.0}
+      - ZILAN_TRACE_SLOW_REQUEST_MS=${ZILAN_TRACE_SLOW_REQUEST_MS:-1000}
+      - ZILAN_TRACE_SLOW_SQL_MS=${ZILAN_TRACE_SLOW_SQL_MS:-200}
+      - ZILAN_TRACE_MEMORY_TRACES=${ZILAN_TRACE_MEMORY_TRACES:-500}
+      - ZILAN_TRACE_MAX_SPANS=${ZILAN_TRACE_MAX_SPANS:-4000}
+      - ZILAN_TRACE_SQL_TEXT=${ZILAN_TRACE_SQL_TEXT:-true}
+      - ZILAN_TRACE_SKIP_PATHS=${ZILAN_TRACE_SKIP_PATHS:-/assets/,/health,/favicon.ico,/swagger/}
+      - ZILAN_TRACE_STDOUT=${ZILAN_TRACE_STDOUT:-false}
+
+      # ========== 备份（默认关闭）==========
+      - WEKNORA_BACKUP_ENABLED=${WEKNORA_BACKUP_ENABLED:-false}
+      - WEKNORA_BACKUP_STORAGE_PROVIDER=local
+      - WEKNORA_BACKUP_STORAGE_LOCAL_PATH=/data/backups
+      - WEKNORA_BACKUP_SCHEDULE=${WEKNORA_BACKUP_SCHEDULE:-0 0 3 * * *}
+      - WEKNORA_BACKUP_RETENTION_DAILY=${WEKNORA_BACKUP_RETENTION_DAILY:-7}
+      - WEKNORA_BACKUP_RETENTION_WEEKLY=${WEKNORA_BACKUP_RETENTION_WEEKLY:-4}
+      - WEKNORA_BACKUP_RETENTION_MONTHLY=${WEKNORA_BACKUP_RETENTION_MONTHLY:-6}
+      - WEKNORA_BACKUP_COMPRESSION=${WEKNORA_BACKUP_COMPRESSION:-gzip}
+      - WEKNORA_BACKUP_ENCRYPT=${WEKNORA_BACKUP_ENCRYPT:-false}
+      - WEKNORA_BACKUP_PRE_DELETE_SNAPSHOT=${WEKNORA_BACKUP_PRE_DELETE_SNAPSHOT:-true}
+
+      # ========== 可选：Langfuse 观测（留空即关闭）==========
+      - LANGFUSE_ENABLED=${LANGFUSE_ENABLED:-}
+      - LANGFUSE_HOST=${LANGFUSE_HOST:-}
+      - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
+      - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
+    depends_on:
+      docreader:
+        condition: service_healthy
+    networks:
+      - zilan-lite
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  docreader:
+    image: wechatopenai/weknora-docreader:${WEKNORA_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.docreader
+      args:
+        # 注意：docreader 的 Dockerfile 用 sed 直接替换 "http://deb.debian.org"，
+      # 因此这里必须带协议头，否则会拼出非法 URI 导致 apt 全挂。
+      - APT_MIRROR=${APT_MIRROR:-http://mirrors.aliyun.com}
+      - PIP_INDEX_URL=${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+    container_name: Zilan-lite-docreader
+    expose:
+      - "50051"
+    volumes:
+      - lite-docreader-tmp:/tmp/docreader
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - DOCREADER_IMAGE_OUTPUT_DIR=/tmp/docreader
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
+      - SSRF_WHITELIST=${SSRF_WHITELIST:-}
+      - SSRF_WHITELIST_EXTRA=${SSRF_WHITELIST_EXTRA:-}
+      - GRPC_TLS_ENABLED=false
+      - GRPC_AUTH_TOKEN=${GRPC_AUTH_TOKEN:-}
+      # 单机资源有限，worker 数保守配置
+      - DOCREADER_GRPC_MAX_WORKERS=${DOCREADER_GRPC_MAX_WORKERS:-2}
+      - DOCREADER_GRPC_MAX_FILE_SIZE_MB=${DOCREADER_GRPC_MAX_FILE_SIZE_MB:-${MAX_FILE_SIZE_MB:-50}}
+      - DOCREADER_GRPC_PORT=50051
+      - DOCREADER_DOCX_MAX_PAGES=${DOCREADER_DOCX_MAX_PAGES:-0}
+      - DOCREADER_MARKITDOWN_MAX_WORKERS=${DOCREADER_MARKITDOWN_MAX_WORKERS:-1}
+      - DOCREADER_EXTERNAL_HTTP_PROXY=${DOCREADER_EXTERNAL_HTTP_PROXY:-}
+      - DOCREADER_EXTERNAL_HTTPS_PROXY=${DOCREADER_EXTERNAL_HTTPS_PROXY:-}
+      # 解析预算：超限中止但保留已产出内容（标记 incomplete 而非失败）
+      - DOCREADER_PARSE_MEMORY_MB=${DOCREADER_PARSE_MEMORY_MB:-2048}
+      - DOCREADER_PARSE_TIME_LIMIT_SECONDS=${DOCREADER_PARSE_TIME_LIMIT_SECONDS:-0}
+      # 重型 OpenDataLoader 后端在 Lite 下默认关闭
+      - DOCREADER_ODL_HYBRID=${DOCREADER_ODL_HYBRID:-off}
+      - DOCREADER_ODL_MAX_WORKERS=${DOCREADER_ODL_MAX_WORKERS:-1}
+      # ----- PDF 渲染 -----
+      - DOCREADER_PDF_RENDER_MAX_WORKERS=${DOCREADER_PDF_RENDER_MAX_WORKERS:-1}
+      - DOCREADER_PDF_RENDER_PARALLELISM=${DOCREADER_PDF_RENDER_PARALLELISM:-}
+      - DOCREADER_PDF_RENDER_DPI=${DOCREADER_PDF_RENDER_DPI:-200}
+      - DOCREADER_PDF_JPEG_QUALITY=${DOCREADER_PDF_JPEG_QUALITY:-85}
+      # 长边上限：调大提升小字识别率，但会增大 gRPC payload，
+      # 需同步确认 DOCREADER_GRPC_MAX_FILE_SIZE_MB 与消息上限
+      - DOCREADER_PDF_RENDER_MAX_EDGE=${DOCREADER_PDF_RENDER_MAX_EDGE:-2000}
+      - DOCREADER_PDF_FORCE_SCANNED=${DOCREADER_PDF_FORCE_SCANNED:-false}
+      - DOCREADER_PDF_SCAN_IMAGE_RATIO=${DOCREADER_PDF_SCAN_IMAGE_RATIO:-}
+      - DOCREADER_PDF_SCAN_MIN_CHARS=${DOCREADER_PDF_SCAN_MIN_CHARS:-}
+      - DOCREADER_PDF_SANITIZE_TEXT=${DOCREADER_PDF_SANITIZE_TEXT:-true}
+      - DOCREADER_PDF_STRIP_CHART_DEBRIS=${DOCREADER_PDF_STRIP_CHART_DEBRIS:-true}
+      - DOCREADER_PDF_RENDER_VECTOR_FIGURES=${DOCREADER_PDF_RENDER_VECTOR_FIGURES:-true}
+      - DOCREADER_PDF_EXTRACT_EMBEDDED_IMAGES=${DOCREADER_PDF_EXTRACT_EMBEDDED_IMAGES:-}
+      - DOCREADER_PDF_SOURCE_BOXES=${DOCREADER_PDF_SOURCE_BOXES:-true}
+      - DOCREADER_PDF_PAGE_CLASSES_LIMIT=${DOCREADER_PDF_PAGE_CLASSES_LIMIT:-200}
+      # ----- 扫描页图像前处理（默认全关，保证解析结果与既有部署一致）-----
+      - DOCREADER_PREPROCESS_MODE=${DOCREADER_PREPROCESS_MODE:-off}
+      - DOCREADER_PREPROCESS_DENOISE_ENABLED=${DOCREADER_PREPROCESS_DENOISE_ENABLED:-false}
+      - DOCREADER_PREPROCESS_DENOISE_SIGMA=${DOCREADER_PREPROCESS_DENOISE_SIGMA:-1.0}
+      - DOCREADER_PREPROCESS_DESKEW_ENABLED=${DOCREADER_PREPROCESS_DESKEW_ENABLED:-false}
+      - DOCREADER_PREPROCESS_DESKEW_ANG_TOL=${DOCREADER_PREPROCESS_DESKEW_ANG_TOL:-15.0}
+      - DOCREADER_PREPROCESS_DESKEW_MIN_SCORE=${DOCREADER_PREPROCESS_DESKEW_MIN_SCORE:-0.5}
+      - DOCREADER_PREPROCESS_CONTRAST_ENABLED=${DOCREADER_PREPROCESS_CONTRAST_ENABLED:-false}
+      - DOCREADER_PREPROCESS_CONTRAST_CLIP=${DOCREADER_PREPROCESS_CONTRAST_CLIP:-2.0}
+      - DOCREADER_PREPROCESS_PAD=${DOCREADER_PREPROCESS_PAD:-0.015}
+    healthcheck:
+      test: ["CMD", "grpc_health_probe", "-addr=localhost:50051"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    networks:
+      - zilan-lite
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+networks:
+  zilan-lite:
+    driver: bridge
+
+volumes:
+  # SQLite 数据库：⚠️ 唯一的数据真相来源，务必纳入宿主机备份
+  lite-db:
+  lite-files:
+  lite-logs:
+  lite-backups:
+  lite-docreader-tmp:

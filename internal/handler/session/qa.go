@@ -17,6 +17,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/tracing/reqtrace"
 	"github.com/Tencent/WeKnora/internal/types"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
 	"github.com/gin-gonic/gin"
@@ -519,6 +520,8 @@ type sseStreamContext struct {
 	asyncCtx         context.Context
 	cancel           context.CancelFunc
 	assistantMessage *types.Message
+	// trace 是异步生成段的独立链路，由生成 goroutine 结束时输出。
+	trace *reqtrace.Trace
 }
 
 // setupSSEStream sets up the SSE streaming context
@@ -542,11 +545,22 @@ func (h *Handler) setupSSEStream(reqCtx *qaRequestContext, generateTitle bool) *
 	eventBus := event.NewEventBus()
 	asyncCtx, cancel := context.WithCancel(logger.CloneContext(baseCtx))
 
+	// 为异步生成段派生独立链路。
+	//
+	// 原因：handler 在 handleAgentEventsForSSE 返回时就结束并输出主链路记录，
+	// 而生成 goroutine 的收尾写入（completeAssistantMessage 的 UPDATE、
+	// 记忆抽取入队）紧随其后，常常落在主链路 Finish 之后。若共用一条链路，
+	// 这些耗时会被当作"链路已输出"丢弃，用户就看不到问答末尾的写库开销。
+	// fork 后生成段成为一条独立记录，用 parent_trace_id 挂回原请求，
+	// 两段都不丢。注意两条链路在时间上重叠，耗时不可相加。
+	asyncCtx, asyncTrace := reqtrace.Fork(asyncCtx, "sse_generate")
+
 	streamCtx := &sseStreamContext{
 		eventBus:         eventBus,
 		asyncCtx:         asyncCtx,
 		cancel:           cancel,
 		assistantMessage: reqCtx.assistantMessage,
+		trace:            asyncTrace,
 	}
 
 	// Setup stop event handler
@@ -918,6 +932,11 @@ func (h *Handler) executeQA(reqCtx *qaRequestContext, mode qaMode, generateTitle
 
 	// Execute QA asynchronously
 	go func() {
+		if streamCtx.trace != nil {
+			// defer 为 LIFO：先注册，因此在下面那个 recover defer 之后执行，
+			// 保证 panic 也被记进链路再输出。
+			defer streamCtx.trace.Finish()
+		}
 		defer func() {
 			if r := recover(); r != nil {
 				buf := make([]byte, 10240)

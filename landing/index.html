@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Zilan — Verifiable answers from scanned documents</title>
+<meta name="description" content="Zilan turns scanned PDFs and paper archives into a knowledge base you can talk to: vision-model OCR, hybrid retrieval, page-level citations.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233788D8'/%3E%3Cpath d='M9 11h14M9 16h10M9 21h14' stroke='%23FAF9F6' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+/* ============ palette & type (pageindex-inspired paper look) ============ */
+:root{
+  --paper:#FAF9F6; --ink:#1E293B; --head:#0F172A; --muted:#5B6B7F;
+  --blue:#3788D8; --blue-soft:#C4D8EB; --line:#E2E8F0; --pencil:#3F4A5A;
+  --serif:"Iowan Old Style","New York",Georgia,"Times New Roman","Noto Serif SC","Songti SC","SimSun",serif;
+  --hand:"Segoe Print","Bradley Hand","Comic Sans MS","Noto Serif SC",cursive;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{background:var(--paper);color:var(--ink);font-family:var(--serif);font-size:17px;line-height:1.65;-webkit-font-smoothing:antialiased}
+::selection{background:var(--blue-soft)}
+a{color:var(--blue);text-decoration:none}
+.wrap{max-width:1060px;margin:0 auto;padding:0 24px}
+
+/* ============ nav ============ */
+nav{position:fixed;top:0;left:0;right:0;z-index:50;background:rgba(250,249,246,.92);backdrop-filter:blur(6px);border-bottom:1px solid var(--line)}
+.nav-in{max-width:1060px;margin:0 auto;padding:0 24px;height:64px;display:flex;align-items:center;justify-content:space-between}
+.logo{display:flex;align-items:baseline;gap:8px;font-weight:700;color:var(--blue);font-size:22px;letter-spacing:.2px}
+.logo .zh{font-size:15px;color:var(--muted);font-weight:500}
+.nav-right{display:flex;align-items:center;gap:12px}
+.lang-btn{font-family:var(--serif);font-size:14px;color:var(--blue);background:transparent;border:1px solid var(--blue-soft);border-radius:6px;padding:5px 12px;cursor:pointer;transition:background .15s}
+.lang-btn:hover{background:#EDF4FB}
+/* sketchy hand-drawn button */
+.sketch-btn{display:inline-block;font-family:var(--serif);color:var(--blue);background:transparent;border:1.6px solid var(--blue);padding:9px 22px;font-size:16px;cursor:pointer;border-radius:255px 15px 225px 15px/15px 225px 15px 255px;transition:transform .15s,background .15s;position:relative}
+.sketch-btn:hover{background:#EDF4FB;transform:translateY(-1px) rotate(-.3deg)}
+.sketch-btn .arr{display:inline-block;transition:transform .15s}
+.sketch-btn:hover .arr{transform:translateX(3px)}
+nav .sketch-btn{padding:6px 16px;font-size:14.5px}
+
+/* ============ hero ============ */
+/* header 同时带 .wrap 类，两者都是 padding 简写；用 header.wrap 提高特异性，
+   否则 .wrap 的 padding:0 24px 会覆盖 132px 顶部留白，badge 会钻到固定导航下面。 */
+header.wrap{padding:132px 24px 30px;text-align:center}
+.badge{display:inline-flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:999px;padding:6px 16px 6px 8px;font-size:14px;color:var(--muted);background:#fff;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+.badge .new{background:#EDF4FB;color:var(--blue);border-radius:999px;padding:2px 10px;font-size:12.5px}
+h1{font-size:clamp(30px,4.6vw,46px);font-weight:500;color:var(--head);line-height:1.28;margin:26px auto 18px;max-width:760px}
+.hl{color:var(--blue);position:relative;white-space:nowrap}
+.hl svg{position:absolute;left:0;right:0;bottom:-8px;width:100%;height:12px;overflow:visible}
+.hl path{stroke:var(--blue);stroke-width:2.4;fill:none;stroke-linecap:round}
+h1 .hl path{animation:draw 1s ease .4s forwards}
+.sub{color:var(--muted);font-size:clamp(16px,2vw,19.5px);max-width:680px;margin:0 auto 30px}
+.hero-cta{margin-bottom:8px}
+
+/* ============ hand-drawn pipeline ============ */
+.pipeline{margin:34px auto 0;max-width:1020px}
+.pipeline svg{width:100%;height:auto;display:block}
+.pencil{stroke:var(--pencil);fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.blueprint{stroke:var(--blue);fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.fillblue{fill:#EDF4FB;stroke:var(--blue);stroke-width:1.5}
+.hand{font-family:var(--hand);fill:var(--muted);font-size:13px}
+.handblue{font-family:var(--hand);fill:var(--blue);font-size:13px}
+.stepnum{font-family:var(--hand);fill:var(--blue);font-size:15px}
+.steplabel{font-family:var(--serif);fill:var(--ink);font-size:14px}
+/* stroke draw-in */
+.draw{stroke-dasharray:1;stroke-dashoffset:1}
+.inview .draw{animation:draw 1.1s ease forwards}
+.inview .draw.d2{animation-delay:.25s}.inview .draw.d3{animation-delay:.5s}.inview .draw.d4{animation-delay:.75s}
+@keyframes draw{to{stroke-dashoffset:0}}
+.fade{opacity:0}
+.inview .fade{animation:fadein .6s ease forwards}
+.inview .fade.d2{animation-delay:.35s}.inview .fade.d3{animation-delay:.6s}.inview .fade.d4{animation-delay:.85s}
+@keyframes fadein{to{opacity:1}}
+
+/* ============ sections ============ */
+section{border-top:1px solid var(--line);padding:74px 0;scroll-margin-top:64px}
+.sec-grid{display:grid;grid-template-columns:1fr 1fr;gap:56px;align-items:center}
+h2{font-size:clamp(24px,3vw,32px);font-weight:500;color:var(--head);line-height:1.3;margin-bottom:14px}
+h2 .hl{white-space:normal}
+.lead{color:var(--muted);margin-bottom:26px}
+.metrics{display:flex;gap:34px;flex-wrap:wrap}
+.metric .big{font-size:30px;color:var(--blue);font-weight:500;line-height:1.2}
+.metric .cap{font-size:14px;color:var(--muted);max-width:180px}
+/* reveal on scroll */
+.reveal{opacity:0;transform:translateY(22px);transition:opacity .7s ease,transform .7s ease}
+.reveal.inview{opacity:1;transform:none}
+
+/* ============ scan demo (animated) ============ */
+.scan-demo{position:relative;background:#fff;border:1px solid var(--line);border-radius:10px;padding:22px;box-shadow:0 2px 10px rgba(15,23,42,.05)}
+.scan-stage{display:grid;grid-template-columns:1fr 26px 1fr;gap:6px;align-items:stretch}
+.scan-page{position:relative;border:1.4px solid var(--pencil);border-radius:3px;padding:14px 12px;transform:rotate(-1.6deg);background:#FDFCF9;overflow:hidden;min-height:210px}
+.scan-page .noise{position:absolute;inset:0;background-image:radial-gradient(rgba(63,74,90,.16) 1px,transparent 1px);background-size:9px 11px;pointer-events:none}
+.scan-line{height:6px;background:#B9C2CD;border-radius:3px;margin:9px 0}
+.scan-line.w60{width:60%}.scan-line.w85{width:85%}.scan-line.w40{width:40%}
+.scan-table{border:1.2px solid #9AA6B4;margin:10px 0;border-radius:2px}
+.scan-table div{display:flex;border-bottom:1px solid #9AA6B4}
+.scan-table div:last-child{border-bottom:none}
+.scan-table span{flex:1;height:12px;border-right:1px solid #9AA6B4}
+.scan-table span:last-child{border-right:none}
+.scan-stamp{position:absolute;top:8px;right:8px;font-family:var(--hand);font-size:10px;color:#8A94A2;border:1px solid #B9C2CD;border-radius:3px;padding:1px 6px;transform:rotate(6deg)}
+.beam{position:absolute;left:0;right:0;height:34px;top:-40px;background:linear-gradient(180deg,transparent,rgba(55,136,216,.22) 45%,rgba(55,136,216,.55) 50%,rgba(55,136,216,.22) 55%,transparent);animation:beam 5.2s ease-in-out infinite}
+@keyframes beam{0%{top:-40px}45%{top:100%}55%{top:100%}100%{top:-40px}}
+.scan-arrow{align-self:center;color:var(--blue);font-size:20px;text-align:center;font-family:var(--hand)}
+.md-out{border:1.4px solid var(--blue);border-radius:3px;background:#fff;padding:14px 12px;font-family:var(--mono);font-size:11.5px;line-height:1.75;color:var(--ink);min-height:210px;overflow:hidden}
+.md-out .l{opacity:0;animation:mdline 5.2s infinite}
+.md-out .l b{color:var(--blue);font-weight:600}
+.md-out .l:nth-child(1){animation-delay:.4s}.md-out .l:nth-child(2){animation-delay:.8s}
+.md-out .l:nth-child(3){animation-delay:1.2s}.md-out .l:nth-child(4){animation-delay:1.6s}
+.md-out .l:nth-child(5){animation-delay:2s}.md-out .l:nth-child(6){animation-delay:2.4s}
+.md-out .l:nth-child(7){animation-delay:2.8s}
+@keyframes mdline{0%,6%{opacity:0}12%,88%{opacity:1}96%,100%{opacity:0}}
+.scan-cap{margin-top:12px;font-family:var(--hand);font-size:12.5px;color:var(--muted);text-align:center}
+
+/* ============ chat demo (animated) ============ */
+.chat-demo{background:#fff;border:1px solid var(--line);border-radius:10px;padding:20px;box-shadow:0 2px 10px rgba(15,23,42,.05)}
+.chat-head{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);border-bottom:1px solid var(--line);padding-bottom:10px;margin-bottom:14px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--blue)}
+.bubble{border-radius:10px;padding:10px 14px;font-size:14.5px;margin-bottom:12px;max-width:92%}
+.bubble.q{background:#EDF4FB;color:var(--head);margin-left:auto;border:1px solid var(--blue-soft)}
+.bubble.a{background:var(--paper);border:1px solid var(--line);color:var(--ink)}
+.cite{display:inline-block;font-family:var(--mono);font-size:11px;color:var(--blue);border:1px solid var(--blue-soft);background:#EDF4FB;border-radius:4px;padding:0 5px;margin:0 2px;vertical-align:1px}
+.cite-card{border:1px dashed var(--blue-soft);border-radius:8px;background:#FBFDFF;padding:9px 12px;font-size:12.5px;color:var(--muted)}
+.cite-card .src{font-family:var(--mono);font-size:11px;color:var(--blue)}
+.cite-card mark{background:#FFF3C4;color:var(--head);padding:0 2px;border-radius:2px}
+.typing::after{content:"▍";color:var(--blue);animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.hidden{display:none}
+
+/* ============ engine cards ============ */
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:18px;margin-top:34px}
+.card{background:#fff;border:1.4px solid var(--pencil);border-radius:255px 15px 225px 15px/15px 225px 15px 255px;padding:22px 18px;transition:transform .2s,box-shadow .2s}
+.card:hover{transform:translateY(-4px) rotate(-.4deg);box-shadow:0 6px 18px rgba(15,23,42,.08)}
+.card .big{font-size:24px;color:var(--blue);font-weight:500;margin-bottom:8px}
+.card p{font-size:14px;color:var(--muted)}
+.card svg{width:34px;height:34px;margin-bottom:10px}
+
+/* ============ footer ============ */
+footer{border-top:1px solid var(--line);padding:40px 0 46px}
+.foot-in{display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap}
+.foot-tag{color:var(--muted);font-size:14px}
+.copy{color:#9AA6B4;font-size:13px}
+
+@media (max-width:860px){
+  .sec-grid{grid-template-columns:1fr;gap:34px}
+  .cards{grid-template-columns:1fr 1fr}
+  /* 流程图不压缩：给固定宽度 + 横向滚动，否则 4 步文字会小到看不清 */
+  .pipeline{overflow-x:auto;-webkit-overflow-scrolling:touch;margin-left:-24px;margin-right:-24px;padding:0 24px 6px}
+  .pipeline svg{width:900px;min-width:900px;height:auto}
+}
+@media (max-width:520px){
+  .cards{grid-template-columns:1fr}
+  .metrics{gap:22px}
+  /* 窄屏导航收紧，避免按钮贴边溢出 */
+  .nav-in{padding:0 14px;gap:8px}
+  .logo{font-size:19px}
+  .logo .zh{display:none}
+  .lang-btn{padding:4px 9px;font-size:13px}
+  nav .sketch-btn{padding:5px 11px;font-size:13px}
+  nav .sketch-btn .arr{display:none}
+  header.wrap{padding:104px 18px 24px}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+  .draw{stroke-dashoffset:0}.fade,.reveal{opacity:1;transform:none}.md-out .l{opacity:1}
+}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="nav-in">
+    <a class="logo" href="#">Zilan<span class="zh">知澜</span></a>
+    <div class="nav-right">
+      <button class="lang-btn" id="langBtn" aria-label="Switch language">中文</button>
+      <a class="sketch-btn" id="navCta" href="#"><span data-i18n="cta">Quick Experience</span> <span class="arr">→</span></a>
+    </div>
+  </div>
+</nav>
+
+<header class="wrap">
+  <a class="badge" href="#scans"><span class="new">New</span><span data-i18n="badge">Scanned-PDF intelligence — tables, charts &amp; citations</span><span>›</span></a>
+  <h1 data-i18n-html="h1">Get <span class="hl">verifiable<svg viewBox="0 0 120 12" preserveAspectRatio="none"><path class="draw" pathLength="1" d="M3 8 C 30 4, 60 10, 117 6"/></svg></span> answers from scanned documents</h1>
+  <p class="sub" data-i18n="sub">Zilan turns paper archives, standards and reports into a knowledge base you can talk to — vision-model OCR, hybrid retrieval, and a citation on every answer.</p>
+  <div class="hero-cta"><a class="sketch-btn" id="heroCta" href="#" style="font-size:18px;padding:12px 30px"><span data-i18n="cta">Quick Experience</span> <span class="arr">→</span></a></div>
+
+  <!-- hand-drawn 4-step pipeline -->
+  <div class="pipeline" id="pipeline">
+    <svg viewBox="0 0 1020 250" role="img" aria-label="Zilan pipeline: scans, OCR, retrieval, cited answer">
+      <!-- step 1: your scans -->
+      <g class="fade">
+        <text x="60" y="26" class="hand" data-i18n-svg="p1cap">your scans</text>
+        <g transform="rotate(-3 90 110)">
+          <rect x="42" y="52" width="66" height="86" rx="2" class="pencil draw" pathLength="1"/>
+          <path d="M52 70h44M52 82h40M52 94h44M52 106h30" class="pencil draw d2" pathLength="1"/>
+        </g>
+        <g transform="rotate(2 120 130)">
+          <rect x="78" y="76" width="66" height="86" rx="2" class="pencil draw d2" pathLength="1" fill="#FDFCF9"/>
+          <path d="M88 94h44M88 106h40M88 118h44M88 130h30" class="pencil draw d3" pathLength="1"/>
+          <text x="98" y="152" class="hand" font-size="9">SCAN</text>
+        </g>
+        <ellipse cx="112" cy="118" rx="42" ry="50" class="blueprint draw d3" pathLength="1"/>
+      </g>
+      <path d="M162 118 C 180 112, 190 124, 208 118 m-8 -5 l8 5 l-9 4" class="blueprint draw d2" pathLength="1"/>
+      <!-- step 2: vision OCR -->
+      <g class="fade d2">
+        <text x="252" y="26" class="hand" data-i18n-svg="p2cap">vision model reads</text>
+        <rect x="222" y="46" width="120" height="120" rx="3" class="pencil draw d2" pathLength="1" fill="#fff"/>
+        <path d="M234 66h60M234 78h96M234 90h80" class="pencil draw d3" pathLength="1"/>
+        <rect x="234" y="102" width="96" height="34" class="pencil draw d3" pathLength="1"/>
+        <path d="M234 113h96M234 124h96M266 102v34M298 102v34" class="pencil draw d4" pathLength="1"/>
+        <path d="M234 148h70" class="pencil draw d4" pathLength="1"/>
+        <path d="M352 60 l14 0 m-14 0 l0 14 M352 152 l14 0 m-14 0 l0 -14" class="blueprint draw d3" pathLength="1"/>
+        <text x="300" y="182" class="handblue" data-i18n-svg="p2note">layout + tables kept</text>
+      </g>
+      <path d="M368 118 C 386 112, 396 124, 414 118 m-8 -5 l8 5 l-9 4" class="blueprint draw d3" pathLength="1"/>
+      <!-- step 3: hybrid retrieval -->
+      <g class="fade d3">
+        <text x="470" y="26" class="hand" data-i18n-svg="p3cap">BM25 + vector</text>
+        <g class="pencil">
+          <rect x="432" y="48" width="40" height="52" rx="2" class="pencil draw d3" pathLength="1"/>
+          <rect x="480" y="48" width="40" height="52" rx="2" class="pencil draw d3" pathLength="1"/>
+          <rect x="528" y="48" width="40" height="52" rx="2" class="pencil draw d3" pathLength="1"/>
+          <rect x="432" y="110" width="40" height="52" rx="2" class="pencil draw d3" pathLength="1"/>
+          <rect x="480" y="110" width="40" height="52" rx="2" class="fillblue draw d4" pathLength="1"/>
+          <rect x="528" y="110" width="40" height="52" rx="2" class="pencil draw d3" pathLength="1"/>
+        </g>
+        <path d="M440 62h24M440 72h20M488 62h24M488 72h20M536 62h24M536 72h20M440 124h24M440 134h20M536 124h24M536 134h20" class="pencil draw d4" pathLength="1"/>
+        <path d="M488 124h24M488 134h20M488 144h24" class="blueprint draw d4" pathLength="1"/>
+        <ellipse cx="500" cy="136" rx="27" ry="32" class="blueprint draw d4" pathLength="1"/>
+        <text x="452" y="182" class="handblue" data-i18n-svg="p3note">evidence, not guesses</text>
+      </g>
+      <path d="M580 118 C 598 112, 608 124, 626 118 m-8 -5 l8 5 l-9 4" class="blueprint draw d4" pathLength="1"/>
+      <!-- step 4: cited answer -->
+      <g class="fade d4">
+        <text x="700" y="26" class="hand" data-i18n-svg="p4cap">answer, cited</text>
+        <rect x="646" y="46" width="180" height="60" rx="8" class="pencil draw d4" pathLength="1" fill="#fff"/>
+        <path d="M660 66h150M660 80h120" class="pencil draw d4" pathLength="1"/>
+        <rect x="760" y="86" width="52" height="18" rx="4" class="fillblue draw d4" pathLength="1"/>
+        <text x="768" y="99" class="handblue" font-size="10">p. 34</text>
+        <ellipse cx="786" cy="95" rx="34" ry="16" class="blueprint draw d4" pathLength="1"/>
+        <rect x="646" y="120" width="180" height="46" rx="8" class="pencil draw d4" pathLength="1" fill="#FDFCF9"/>
+        <path d="M660 136h150M660 150h100" class="pencil draw d4" pathLength="1"/>
+        <text x="660" y="182" class="handblue" data-i18n-svg="p4note">every claim traceable</text>
+      </g>
+      <!-- step labels -->
+      <g class="fade d2">
+        <text x="42" y="222" class="stepnum">1.</text><text x="62" y="222" class="steplabel" data-i18n-svg="s1">Upload your scans</text>
+        <text x="222" y="222" class="stepnum">2.</text><text x="242" y="222" class="steplabel" data-i18n-svg="s2">Vision OCR reads every page</text>
+        <text x="432" y="222" class="stepnum">3.</text><text x="452" y="222" class="steplabel" data-i18n-svg="s3">Retrieval finds evidence</text>
+        <text x="646" y="222" class="stepnum">4.</text><text x="666" y="222" class="steplabel" data-i18n-svg="s4">Answer with page citations</text>
+      </g>
+    </svg>
+  </div>
+</header>
+
+<!-- ============ scanned pdf section ============ -->
+<section id="scans">
+  <div class="wrap sec-grid">
+    <div class="reveal">
+      <h2 data-i18n-html="scansTitle">Scanned PDFs, <span class="hl">finally readable</span></h2>
+      <p class="lead" data-i18n="scansLead">Most RAG tools choke on scans. Zilan renders each page at print quality, cleans skew and noise, then lets a vision model read layout, tables and charts the way a human would — and keeps every digit faithful.</p>
+      <div class="metrics">
+        <div class="metric"><div class="big" data-i18n="m1big">Tables intact</div><div class="cap" data-i18n="m1cap">Merged headers, empty cells and every digit transcribed faithfully.</div></div>
+        <div class="metric"><div class="big" data-i18n="m2big">Skew cleaned</div><div class="cap" data-i18n="m2cap">Deskew, contrast and print-quality rendering before OCR.</div></div>
+        <div class="metric"><div class="big" data-i18n="m3big">Charts read</div><div class="cap" data-i18n="m3cap">Diagrams, stamps and figures understood — not just text.</div></div>
+      </div>
+    </div>
+    <div class="reveal">
+      <div class="scan-demo">
+        <div class="scan-stage">
+          <div class="scan-page">
+            <div class="noise"></div><div class="beam"></div>
+            <span class="scan-stamp">SCAN · 1998</span>
+            <div class="scan-line w60"></div><div class="scan-line w85"></div><div class="scan-line w85"></div>
+            <div class="scan-table"><div><span></span><span></span><span></span></div><div><span></span><span></span><span></span></div><div><span></span><span></span><span></span></div></div>
+            <div class="scan-line w40"></div><div class="scan-line w85"></div>
+          </div>
+          <div class="scan-arrow">→</div>
+          <div class="md-out" aria-hidden="true">
+            <div class="l"><b>##</b> <span data-i18n="md1">Safety requirements</span></div>
+            <div class="l"><span data-i18n="md2">The safety factor shall</span></div>
+            <div class="l"><span data-i18n="md3">not be less than 5.</span></div>
+            <div class="l">| <span data-i18n="md4">Item</span> | <span data-i18n="md5">Value</span> |</div>
+            <div class="l">| --- | --- |</div>
+            <div class="l">| <span data-i18n="md6">Rope dia.</span> | 12 mm |</div>
+            <div class="l">| <span data-i18n="md7">Factor</span> | <b>5</b> |</div>
+          </div>
+        </div>
+        <div class="scan-cap" data-i18n="scanCap">a 1998 scan → structured Markdown, tables preserved</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ verifiable answers section ============ -->
+<section id="answers">
+  <div class="wrap sec-grid">
+    <div class="reveal" style="order:2">
+      <h2 data-i18n-html="ansTitle">Answers you can <span class="hl">verify</span></h2>
+      <p class="lead" data-i18n="ansLead">Every response carries line-level citations back to the exact page and quote. Hybrid BM25 + vector retrieval with parent-child context means the model argues from your documents, not from memory.</p>
+      <div class="metrics">
+        <div class="metric"><div class="big">p. 34</div><div class="cap" data-i18n="a1cap">Page-level citations on every answer.</div></div>
+        <div class="metric"><div class="big">2×</div><div class="cap" data-i18n="a2cap">Keyword + semantic retrieval in one pass.</div></div>
+        <div class="metric"><div class="big" data-i18n="a3big">100%</div><div class="cap" data-i18n="a3cap">Of answers grounded in your sources.</div></div>
+      </div>
+    </div>
+    <div class="reveal" style="order:1">
+      <div class="chat-demo">
+        <div class="chat-head"><span class="dot"></span><span data-i18n="chatHead">Zilan · knowledge Q&amp;A</span></div>
+        <div class="bubble q" id="chatQ"></div>
+        <div class="bubble a"><span id="chatA"></span><span class="cite hidden" id="chatCite">[1]</span></div>
+        <div class="cite-card hidden" id="chatCard">
+          <span class="src">[1] annual_report.pdf · p. 34</span><br>
+          <span data-i18n-html="quote">“…revenue grew <mark>18% year-over-year</mark>, driven by the services segment…”</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ engine section ============ -->
+<section id="engine">
+  <div class="wrap">
+    <div class="reveal" style="text-align:center;max-width:640px;margin:0 auto">
+      <h2 data-i18n-html="engTitle">One engine for <span class="hl">all your knowledge</span></h2>
+      <p class="lead" data-i18n="engLead">Beyond scans: a complete, self-hosted knowledge platform.</p>
+    </div>
+    <div class="cards">
+      <div class="card reveal">
+        <svg viewBox="0 0 34 34"><path class="pencil" d="M8 4h13l6 6v20H8z M21 4v6h6 M12 16h11M12 21h11M12 26h7"/></svg>
+        <div class="big" data-i18n="c1big">25+ formats</div>
+        <p data-i18n="c1p">PDF, Word, PowerPoint, Excel, EPUB, Markdown, images and audio — one pipeline.</p>
+      </div>
+      <div class="card reveal">
+        <svg viewBox="0 0 34 34"><circle class="pencil" cx="9" cy="9" r="4"/><circle class="pencil" cx="25" cy="12" r="4"/><circle class="pencil" cx="15" cy="25" r="4"/><path class="blueprint" d="M12 11l9 1M11 12l3 9M22 15l-5 7"/></svg>
+        <div class="big" data-i18n="c2big">Graph &amp; Wiki</div>
+        <p data-i18n="c2p">A Neo4j knowledge graph plus auto-generated wikis, summaries and suggested questions.</p>
+      </div>
+      <div class="card reveal">
+        <svg viewBox="0 0 34 34"><rect class="pencil" x="6" y="8" width="22" height="16" rx="3"/><path class="pencil" d="M12 16h2M20 16h2M13 20h8M17 4v4"/><circle class="blueprint" cx="17" cy="4" r="2"/></svg>
+        <div class="big" data-i18n="c3big">Agents &amp; skills</div>
+        <p data-i18n="c3p">Composable agents with sandboxed skills, and IM channels such as Feishu.</p>
+      </div>
+      <div class="card reveal">
+        <svg viewBox="0 0 34 34"><path class="pencil" d="M17 3l11 4v8c0 8-5 13-11 16C11 28 6 23 6 15V7z"/><path class="blueprint" d="M12 16l4 4 7-8"/></svg>
+        <div class="big" data-i18n="c4big">Private by design</div>
+        <p data-i18n="c4p">Self-hosted: PostgreSQL primary–replica, Redis, MinIO, multi-tenant workspaces with RBAC.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap foot-in">
+    <div>
+      <a class="logo" href="#" style="font-size:19px">Zilan<span class="zh">知澜</span></a>
+      <div class="foot-tag" data-i18n="footTag">Document intelligence for precision, traceability and context.</div>
+    </div>
+    <div class="copy">© 2026 Zilan · <span data-i18n="footSelf">self-hosted</span></div>
+  </div>
+</footer>
+
+<script>
+(function(){
+  "use strict";
+  /* ---------- i18n ---------- */
+  var I18N = {
+    en: {
+      cta:"Quick Experience", badge:"Scanned-PDF intelligence — tables, charts & citations",
+      h1:'Get <span class="hl">verifiable<svg viewBox="0 0 120 12" preserveAspectRatio="none"><path class="draw" pathLength="1" d="M3 8 C 30 4, 60 10, 117 6"/></svg></span> answers from scanned documents',
+      sub:"Zilan turns paper archives, standards and reports into a knowledge base you can talk to — vision-model OCR, hybrid retrieval, and a citation on every answer.",
+      p1cap:"your scans", p2cap:"vision model reads", p3cap:"BM25 + vector", p4cap:"answer, cited",
+      p2note:"layout + tables kept", p3note:"evidence, not guesses", p4note:"every claim traceable",
+      s1:"Upload your scans", s2:"Vision OCR reads every page", s3:"Retrieval finds evidence", s4:"Answer with page citations",
+      scansTitle:'Scanned PDFs, <span class="hl">finally readable</span>',
+      scansLead:"Most RAG tools choke on scans. Zilan renders each page at print quality, cleans skew and noise, then lets a vision model read layout, tables and charts the way a human would — and keeps every digit faithful.",
+      m1big:"Tables intact", m1cap:"Merged headers, empty cells and every digit transcribed faithfully.",
+      m2big:"Skew cleaned", m2cap:"Deskew, contrast and print-quality rendering before OCR.",
+      m3big:"Charts read", m3cap:"Diagrams, stamps and figures understood — not just text.",
+      md1:"Safety requirements", md2:"The safety factor shall", md3:"not be less than 5.", md4:"Item", md5:"Value", md6:"Rope dia.", md7:"Factor",
+      scanCap:"a 1998 scan → structured Markdown, tables preserved",
+      ansTitle:'Answers you can <span class="hl">verify</span>',
+      ansLead:"Every response carries line-level citations back to the exact page and quote. Hybrid BM25 + vector retrieval with parent-child context means the model argues from your documents, not from memory.",
+      a1cap:"Page-level citations on every answer.", a2cap:"Keyword + semantic retrieval in one pass.",
+      a3big:"100%", a3cap:"Of answers grounded in your sources.",
+      chatHead:"Zilan · knowledge Q&A",
+      chatQ:"What does the report say about revenue growth?",
+      chatA:"Revenue grew 18% year-over-year, driven by the services segment ",
+      quote:'“…revenue grew <mark>18% year-over-year</mark>, driven by the services segment…”',
+      engTitle:'One engine for <span class="hl">all your knowledge</span>',
+      engLead:"Beyond scans: a complete, self-hosted knowledge platform.",
+      c1big:"25+ formats", c1p:"PDF, Word, PowerPoint, Excel, EPUB, Markdown, images and audio — one pipeline.",
+      c2big:"Graph & Wiki", c2p:"A Neo4j knowledge graph plus auto-generated wikis, summaries and suggested questions.",
+      c3big:"Agents & skills", c3p:"Composable agents with sandboxed skills, and IM channels such as Feishu.",
+      c4big:"Private by design", c4p:"Self-hosted: PostgreSQL primary–replica, Redis, MinIO, multi-tenant workspaces with RBAC.",
+      footTag:"Document intelligence for precision, traceability and context.", footSelf:"self-hosted",
+      title:"Zilan — Verifiable answers from scanned documents"
+    },
+    zh: {
+      cta:"快速体验", badge:"扫描件 PDF 智能解析 —— 表格、图表与逐页引用",
+      h1:'从扫描件中获得<span class="hl">可验证<svg viewBox="0 0 120 12" preserveAspectRatio="none"><path class="draw" pathLength="1" d="M3 8 C 30 4, 60 10, 117 6"/></svg></span>的答案',
+      sub:"知澜把纸质档案、标准与报告变成可以对话的知识库 —— 视觉模型 OCR、混合检索，每个答案都带引用。",
+      p1cap:"你的扫描件", p2cap:"视觉模型逐页阅读", p3cap:"BM25 + 向量", p4cap:"带引用的答案",
+      p2note:"版面与表格完整保留", p3note:"要证据，不要猜测", p4note:"每句话都可溯源",
+      s1:"上传扫描件", s2:"视觉 OCR 逐页解析", s3:"混合检索定位证据", s4:"答案附页级引用",
+      scansTitle:'扫描件 PDF，<span class="hl">终于可读</span>',
+      scansLead:"多数 RAG 工具在扫描件面前束手无策。知澜以印刷级质量渲染每一页，先做倾斜与噪点清洗，再让视觉模型像人一样阅读版面、表格与图表 —— 且每个数字都忠实抄录。",
+      m1big:"表格保真", m1cap:"合并表头、空单元格与每一位数字都忠实转录。",
+      m2big:"倾斜清洗", m2cap:"OCR 前先做纠偏、对比度增强与印刷级渲染。",
+      m3big:"图表理解", m3cap:"图示、印章与图形都能理解 —— 不止文字。",
+      md1:"安全要求", md2:"安全系数应", md3:"不小于 5。", md4:"项目", md5:"数值", md6:"绳径", md7:"系数",
+      scanCap:"一份 1998 年的扫描件 → 结构化 Markdown，表格完整保留",
+      ansTitle:'答案，<span class="hl">可以验证</span>',
+      ansLead:"每个回答都带行级引用，精确回到原文页码与引文。BM25 + 向量混合检索配合父子分块上下文，让模型依据你的文档论证，而不是凭记忆。",
+      a1cap:"每个答案都有页级引用。", a2cap:"关键词 + 语义检索一次完成。",
+      a3big:"100%", a3cap:"的回答均源于你的资料。",
+      chatHead:"知澜 · 知识问答",
+      chatQ:"报告里关于营收增长是怎么说的？",
+      chatA:"营收同比增长 18%，主要由服务业务驱动 ",
+      quote:'“……营收<mark>同比增长 18%</mark>，主要由服务业务驱动……”',
+      engTitle:'一个引擎，<span class="hl">承载全部知识</span>',
+      engLead:"不止扫描件：一套完整的、可私有部署的知识平台。",
+      c1big:"25+ 格式", c1p:"PDF、Word、PPT、Excel、EPUB、Markdown、图片与音频 —— 一条流水线。",
+      c2big:"图谱与 Wiki", c2p:"Neo4j 知识图谱，自动生成 Wiki、摘要与推荐问题。",
+      c3big:"智能体与技能", c3p:"可组合的智能体、沙箱技能，支持飞书等 IM 渠道。",
+      c4big:"天生私有", c4p:"私有部署：PostgreSQL 主从、Redis、MinIO、多租户工作区与 RBAC。",
+      footTag:"面向精确、可溯源与上下文的文档智能。", footSelf:"私有部署",
+      title:"知澜 Zilan —— 从扫描件中获得可验证的答案"
+    }
+  };
+  var lang = "en";
+  try { var saved = localStorage.getItem("zilan-lang"); if (saved === "zh" || saved === "en") lang = saved; } catch(e){}
+
+  function applyLang(l){
+    lang = l;
+    var dict = I18N[l];
+    document.documentElement.lang = (l === "zh") ? "zh-CN" : "en";
+    document.title = dict.title;
+    document.querySelectorAll("[data-i18n]").forEach(function(el){
+      var k = el.getAttribute("data-i18n"); if (dict[k] != null) el.textContent = dict[k];
+    });
+    document.querySelectorAll("[data-i18n-html]").forEach(function(el){
+      var k = el.getAttribute("data-i18n-html"); if (dict[k] != null) el.innerHTML = dict[k];
+    });
+    document.querySelectorAll("[data-i18n-svg]").forEach(function(el){
+      var k = el.getAttribute("data-i18n-svg"); if (dict[k] != null) el.textContent = dict[k];
+    });
+    document.getElementById("langBtn").textContent = (l === "en") ? "中文" : "EN";
+    try { localStorage.setItem("zilan-lang", l); } catch(e){}
+    restartChat();
+  }
+  document.getElementById("langBtn").addEventListener("click", function(){
+    applyLang(lang === "en" ? "zh" : "en");
+  });
+
+  /* ---------- CTA → app on :8080 (same host) ---------- */
+  var appUrl = location.protocol + "//" + location.hostname + ":8080";
+  ["navCta","heroCta"].forEach(function(id){ document.getElementById(id).href = appUrl; });
+
+  /* ---------- scroll reveal + svg draw ---------- */
+  var io = new IntersectionObserver(function(entries){
+    entries.forEach(function(en){
+      if (en.isIntersecting){ en.target.classList.add("inview"); io.unobserve(en.target); }
+    });
+  }, {threshold:.18});
+  document.querySelectorAll(".reveal, #pipeline").forEach(function(el){ io.observe(el); });
+
+  /* ---------- looping chat demo ---------- */
+  var chatTimers = [];
+  function later(fn, ms){ chatTimers.push(setTimeout(fn, ms)); }
+  function restartChat(){
+    chatTimers.forEach(clearTimeout); chatTimers = [];
+    var q = document.getElementById("chatQ"), a = document.getElementById("chatA"),
+        cite = document.getElementById("chatCite"), card = document.getElementById("chatCard");
+    var dict = I18N[lang], qi = 0, ai = 0;
+    q.textContent = ""; a.textContent = "";
+    cite.classList.add("hidden"); card.classList.add("hidden");
+    q.classList.add("typing");
+    function typeQ(){
+      if (qi <= dict.chatQ.length){ q.textContent = dict.chatQ.slice(0, qi); qi++; later(typeQ, 34); }
+      else { q.classList.remove("typing"); a.classList.add("typing"); later(typeA, 350); }
+    }
+    function typeA(){
+      if (ai <= dict.chatA.length){ a.textContent = dict.chatA.slice(0, ai); ai++; later(typeA, 22); }
+      else {
+        a.classList.remove("typing"); cite.classList.remove("hidden");
+        later(function(){ card.classList.remove("hidden"); }, 420);
+        later(restartChat, 7000);
+      }
+    }
+    later(typeQ, 500);
+  }
+
+  applyLang(lang);
+})();
+</script>
+</body>
+</html>

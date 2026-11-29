@@ -580,6 +580,10 @@ func CloneContext(ctx context.Context) context.Context {
 		// to the same trace opened by GinMiddleware, instead of each call
 		// auto-creating its own orphan trace.
 		types.LangfuseTraceContextKey,
+		// 同理保留 reqtrace 链路：handler 普遍用 CloneContext 重建 ctx 再
+		// 传给 service/repository，丢掉这个键就等于丢掉该请求的全部 SQL
+		// 与阶段耗时归属。
+		types.RequestTraceContextKey,
 	} {
 		if v := ctx.Value(k); v != nil {
 			newCtx = context.WithValue(newCtx, k, v)

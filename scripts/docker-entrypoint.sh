@@ -12,7 +12,20 @@ set -e
 MOUNT_DIRS=(
     /app/skills/preloaded
     /data/files
+    /data/db
+    /data/backups
+    /app/logs
 )
+
+# 这些目录即使没有挂载卷也必须存在且可写：
+#   /app/logs   —— 全链路追踪 JSONL（ZILAN_TRACE_SINK_PATH）与 LOG_PATH
+#   /data/db    —— SQLite 部署的 DB_PATH 所在目录
+#   /data/backups —— 本地备份目标目录
+# 缺失时进程会在首次写入时报 permission denied / no such directory，
+# 因此在 drop 权限之前先建好。
+for dir in /app/logs /data/db /data/backups; do
+    mkdir -p "$dir" 2>/dev/null || true
+done
 
 for dir in "${MOUNT_DIRS[@]}"; do
     if [ -d "$dir" ]; then

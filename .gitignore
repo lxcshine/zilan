@@ -4,6 +4,8 @@
 !.gitignore
 # 环境变量示例文件随仓库分发（README 的 cp .env.example .env 依赖它）；.env 本体含密钥，保持忽略
 !.env.example
+# 生产部署模板同理：只含占位符与说明，不含真实密钥
+!.env.prod.example
 
 # 敏感文件
 *.pem
@@ -73,3 +75,12 @@ fix-docker.sh
 
 # WeChat Mini Program local/private configuration
 miniprogram/project.private.config.json
+
+# 本地部署脚本、探针与临时产物（含服务器凭据，绝不入库）
+.tmp_eval/
+
+# 扫描件评测语料目录（体积大，含第三方标准全文）
+GB8918-2006_OCR解析结果/
+
+# 第三方便携工具包（含二进制，体积大）
+craft-anything-*/

@@ -387,5 +387,9 @@ func RegisterSystemAdminRoutes(
 			g.apiKeyRoute(adminRoutes, http.MethodGet, "/audit-log",
 				apiKeyPlatform(types.APIKeyCapabilitySystemAuditRead), auditLogHandler.ListSystemAuditLog)
 		}
+
+		// 全链路耗时与数据库操作诊断（最近链路 / 单链路明细 / 接口与 SQL 排行）。
+		// 只读内存聚合与环形缓冲，不额外打库。
+		registerTraceDiagnostics(adminRoutes)
 	}
 }

@@ -41,6 +41,11 @@ const (
 	// request lifecycle. Defined here (not inside the langfuse package) so
 	// that logger.CloneContext can preserve it without importing langfuse.
 	LangfuseTraceContextKey ContextKey = "LangfuseTrace"
+	// RequestTraceContextKey carries the active *reqtrace.Trace across the
+	// request lifecycle. Defined here (not inside the reqtrace package) so
+	// that logger.CloneContext can preserve it without importing reqtrace,
+	// which itself imports logger. See internal/tracing/reqtrace.
+	RequestTraceContextKey ContextKey = "RequestTrace"
 	// SystemAdminContextKey is the context key indicating whether the user is a system administrator
 	SystemAdminContextKey ContextKey = "SystemAdmin"
 	// BackgroundTaskContextKey marks a context whose model calls originate from

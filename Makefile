@@ -240,13 +240,18 @@ deps:
 
 # Build for production
 # google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=warn for qdrant milvus proto conflict
+#
+# -tags sqlite_fts5：SQLite 全文检索（FTS5）必须在编译期开启，否则
+# RETRIEVE_DRIVER=sqlite 建虚拟表时报 "no such module: fts5"。此前只有
+# build-lite 带这个 tag，而 Docker 镜像走的是 build-prod，导致镜像里
+# DB_DRIVER=sqlite 的部署无法检索。PostgreSQL 路径不受该 tag 影响。
 build-prod:
 	VERSION=$$(git describe --tags --abbrev=0 2>/dev/null || echo "$${VERSION:-unknown}"); \
 	COMMIT_ID=$${COMMIT_ID:-unknown}; \
 	BUILD_TIME=$${BUILD_TIME:-unknown}; \
 	GO_VERSION=$${GO_VERSION:-unknown}; \
 	LDFLAGS="-X 'github.com/Tencent/WeKnora/internal/handler.Version=$$VERSION' -X 'github.com/Tencent/WeKnora/internal/handler.Edition=standard' -X 'github.com/Tencent/WeKnora/internal/handler.CommitID=$$COMMIT_ID' -X 'github.com/Tencent/WeKnora/internal/handler.BuildTime=$$BUILD_TIME' -X 'github.com/Tencent/WeKnora/internal/handler.GoVersion=$$GO_VERSION' -X 'google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=warn'"; \
-	CGO_ENABLED=1 CGO_CFLAGS="-Wno-deprecated-declarations $(SQLITE_CFLAGS)" CGO_LDFLAGS="$(SQLITE_LDFLAGS)" go build -ldflags="-w -s $$LDFLAGS" -o $(BINARY_NAME) $(MAIN_PATH)
+	CGO_ENABLED=1 CGO_CFLAGS="-Wno-deprecated-declarations $(SQLITE_CFLAGS)" CGO_LDFLAGS="$(SQLITE_LDFLAGS)" go build -tags "sqlite_fts5" -ldflags="-w -s $$LDFLAGS" -o $(BINARY_NAME) $(MAIN_PATH)
 
 # Build Lite version (single binary, SQLite + in-memory queue)
 # 会先构建前端到 web/，再构建 Go 二进制；SKIP_FRONTEND=1 可跳过前端

@@ -15,6 +15,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/middleware/asynqdl"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
+	"github.com/Tencent/WeKnora/internal/tracing/reqtrace"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/hibiken/asynq"
@@ -259,6 +260,10 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
 	// handler execution in a SPAN so all child generations (embedding / VLM /
 	// chat / rerank / ASR) nest correctly in the Langfuse UI.
 	mux.Use(langfuse.AsynqMiddleware())
+
+	// 全链路耗时追踪：为每个后台任务开一条独立链路，让解析/富化/摘要任务
+	// 内部的每一条 SQL 都能归属到具体任务。关闭时纯透传。
+	mux.Use(reqtrace.AsynqMiddleware())
 
 	// Register extract handlers - router will dispatch to appropriate handler
 	mux.HandleFunc(types.TypeChunkExtract, params.ChunkExtractor.Handle)

@@ -14,6 +14,7 @@ import (
 	"github.com/pgvector/pgvector-go"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/plugin/dbresolver"
 )
 
 // pgRepository implements PostgreSQL-based retrieval operations
@@ -210,7 +211,10 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 	}})
 
 	var embeddingDBList []pgVectorWithScore
-	err := g.db.WithContext(ctx).Clauses(conds...).Debug().
+	// 关键词检索必须走主库：ParadeDB Community 的 BM25 索引不支持在只读副本上查询
+	// （报 SQLSTATE 0A000 "Serving reads from a standby requires WAL integration"，
+	// 该能力仅 Enterprise 提供）。向量检索（pgvector）仍可走副本。
+	err := g.db.Clauses(dbresolver.Write).WithContext(ctx).Clauses(conds...).Debug().
 		Select([]string{
 			"paradedb.score(id) as score",
 			"id",

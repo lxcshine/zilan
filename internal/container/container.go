@@ -32,6 +32,7 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/plugin/dbresolver"
 
 	"github.com/Tencent/WeKnora/internal/agent/approval"
 	"github.com/Tencent/WeKnora/internal/application/repository"
@@ -84,6 +85,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/storageallowlist"
 	"github.com/Tencent/WeKnora/internal/stream"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
+	"github.com/Tencent/WeKnora/internal/tracing/reqtrace"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
@@ -614,6 +616,13 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 	var sqliteDBPath string
 	switch os.Getenv("DB_DRIVER") {
 	case "postgres":
+		// sslmode 可配：公网/托管实例通常要求 require 或 verify-full，
+		// 内网容器网络默认 disable。此前写死 disable，无法接入要求 TLS 的
+		// 生产数据库。
+		sslmode := strings.TrimSpace(os.Getenv("DB_SSLMODE"))
+		if sslmode == "" {
+			sslmode = "disable"
+		}
 		// DSN for GORM (key-value format)
 		gormDSN := fmt.Sprintf(
 			"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s TimeZone=UTC",
@@ -622,7 +631,7 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 			os.Getenv("DB_USER"),
 			os.Getenv("DB_PASSWORD"),
 			os.Getenv("DB_NAME"),
-			"disable",
+			sslmode,
 		)
 		dialector = postgres.Open(gormDSN)
 
@@ -640,12 +649,13 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 		logger.Infof(context.Background(), "Skip embedding: %s", skipEmbedding)
 
 		migrateDSN = fmt.Sprintf(
-			"postgres://%s:%s@%s:%s/%s?sslmode=disable&options=-c%%20app.skip_embedding=%s",
+			"postgres://%s:%s@%s:%s/%s?sslmode=%s&options=-c%%20app.skip_embedding=%s",
 			os.Getenv("DB_USER"),
 			encodedPassword, // Use encoded password
 			os.Getenv("DB_HOST"),
 			os.Getenv("DB_PORT"),
 			os.Getenv("DB_NAME"),
+			sslmode,
 			skipEmbedding,
 		)
 
@@ -675,6 +685,13 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 	default:
 		return nil, fmt.Errorf("unsupported database driver: %s", os.Getenv("DB_DRIVER"))
 	}
+	// 全链路耗时追踪初始化必须在 gorm.Open 之前：事务计时需要在
+	// Dialector.Initialize 阶段就包住连接池（显式 db.Transaction() 不经过
+	// GORM 回调，只能在这一层捕获 BEGIN/COMMIT）。
+	traceCfg := reqtrace.ConfigFromEnv()
+	traceStore := reqtrace.Init(traceCfg)
+	dialector = reqtrace.WrapDialector(dialector, traceCfg, traceStore)
+
 	db, err := gorm.Open(dialector, &gorm.Config{
 		NowFunc: func() time.Time {
 			return time.Now().UTC()
@@ -686,6 +703,26 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// 连接池与读写分离。必须在安装 reqtrace 插件之前完成：dbresolver 会在
+	// 每条语句的 Before 回调里切换连接池，顺序反了会让语句归属错乱。
+	// PostgreSQL 配置了 DB_REPLICAS 时启用只读副本负载均衡。
+	if err := configureDBPoolAndReplicas(db, traceCfg, traceStore); err != nil {
+		return nil, err
+	}
+
+	if traceCfg.Enabled {
+		// 每条 SQL 的耗时 / 行数 / 错误，挂到发起它的请求链路上。
+		// 只取占位符形式的 SQL 文本，绝不记录绑定参数值。
+		if err := db.Use(reqtrace.NewGormPlugin(traceCfg, traceStore)); err != nil {
+			return nil, fmt.Errorf("failed to install reqtrace gorm plugin: %w", err)
+		}
+		logger.Infof(context.Background(),
+			"[reqtrace] enabled: sink=%s sample=%.2f slow_request=%.0fms slow_sql=%.0fms",
+			traceStore.AbsSinkDir(), traceCfg.SampleRate, traceCfg.SlowRequestMS, traceCfg.SlowSQLMS)
+	} else {
+		logger.Infof(context.Background(), "[reqtrace] disabled via ZILAN_TRACE_ENABLED=false")
 	}
 
 	// Sanity check: dialect-specific code in services (notably the
@@ -753,18 +790,158 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 		return nil, err
 	}
 
-	// Configure connection pool parameters
-	if os.Getenv("DB_DRIVER") == "sqlite" {
-		// SQLite only supports one concurrent writer even in WAL mode.
-		// Limiting to a single open connection serialises all DB access and
-		// prevents "database is locked" errors from concurrent goroutines.
-		sqlDB.SetMaxOpenConns(1)
-	} else {
-		sqlDB.SetMaxIdleConns(10)
+	// 连接池参数已由 configureDBPoolAndReplicas 统一设置（PostgreSQL 的
+	// max_open / max_idle / max_lifetime 均可经环境变量调整；SQLite 固定
+	// 单写连接）。这里只做一次探活，确认连接确实可用。
+	if err := sqlDB.Ping(); err != nil {
+		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
-	sqlDB.SetConnMaxLifetime(time.Duration(10) * time.Minute)
 
 	return db, nil
+}
+
+// envIntDefault 读取整型环境变量，未设置或非法时返回默认值。
+func envIntDefault(key string, def int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		logger.Warnf(context.Background(),
+			"[db] invalid %s=%q, falling back to %d", key, raw, def)
+		return def
+	}
+	return n
+}
+
+// envDurationDefault 读取 Go duration 环境变量，未设置或非法时返回默认值。
+func envDurationDefault(key string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		logger.Warnf(context.Background(),
+			"[db] invalid %s=%q, falling back to %s", key, raw, def)
+		return def
+	}
+	return d
+}
+
+// postgresSSLMode 返回 PostgreSQL 的 sslmode，默认 disable。
+func postgresSSLMode() string {
+	if v := strings.TrimSpace(os.Getenv("DB_SSLMODE")); v != "" {
+		return v
+	}
+	return "disable"
+}
+
+// postgresDSNFor 拼接指向指定 host:port 的 GORM key=value DSN，
+// 复用主库的用户/口令/库名与 sslmode。
+func postgresDSNFor(addr string) string {
+	host, port := addr, "5432"
+	if i := strings.LastIndex(addr, ":"); i > 0 {
+		host, port = addr[:i], addr[i+1:]
+	}
+	return fmt.Sprintf(
+		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s TimeZone=UTC",
+		host, port,
+		os.Getenv("DB_USER"), os.Getenv("DB_PASSWORD"), os.Getenv("DB_NAME"),
+		postgresSSLMode(),
+	)
+}
+
+// parseDBReplicas 解析 DB_REPLICAS（逗号分隔的 host:port，可省略端口）。
+func parseDBReplicas(raw, defaultPort string) []string {
+	if defaultPort == "" {
+		defaultPort = "5432"
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if !strings.Contains(p, ":") {
+			p = p + ":" + defaultPort
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// configureDBPoolAndReplicas 统一配置连接池，并在 PostgreSQL 下按
+// DB_REPLICAS 启用读写分离。
+//
+// 读写分离语义：
+//   - 所有写操作（INSERT/UPDATE/DELETE，以及事务内的一切语句）走主库；
+//   - 非事务的 SELECT 走副本，策略为随机负载均衡；
+//   - Sources 留空，复用 gorm.Open 已建立的连接池，避免对主库开两份连接。
+//
+// 注意：读写分离依赖主从复制延迟可接受的业务假设。刚写入就立刻读的场景
+// （例如创建后立即查询）在复制延迟窗口内可能读到旧数据。需要强一致的读
+// 应显式放进事务（事务内会强制走主库）。
+func configureDBPoolAndReplicas(db *gorm.DB, traceCfg *reqtrace.Config, traceStore *reqtrace.Store) error {
+	if db == nil {
+		return nil
+	}
+
+	if db.Dialector.Name() == "sqlite" {
+		// SQLite 即使 WAL 模式也只支持单写者，单连接串行化可避免
+		// "database is locked"。SQLite 无读写分离概念。
+		sqlDB, err := db.DB()
+		if err != nil {
+			return err
+		}
+		sqlDB.SetMaxOpenConns(1)
+		sqlDB.SetConnMaxLifetime(envDurationDefault("DB_CONN_MAX_LIFETIME", 10*time.Minute))
+		return nil
+	}
+
+	maxOpen := envIntDefault("DB_MAX_OPEN_CONNS", 50)
+	maxIdle := envIntDefault("DB_MAX_IDLE_CONNS", 10)
+	maxLifetime := envDurationDefault("DB_CONN_MAX_LIFETIME", 10*time.Minute)
+
+	replicaAddrs := parseDBReplicas(os.Getenv("DB_REPLICAS"), os.Getenv("DB_PORT"))
+	if len(replicaAddrs) == 0 {
+		sqlDB, err := db.DB()
+		if err != nil {
+			return err
+		}
+		sqlDB.SetMaxOpenConns(maxOpen)
+		sqlDB.SetMaxIdleConns(maxIdle)
+		sqlDB.SetConnMaxLifetime(maxLifetime)
+		logger.Infof(context.Background(),
+			"[db] pool: max_open=%d max_idle=%d max_lifetime=%s (single node, no replicas)",
+			maxOpen, maxIdle, maxLifetime)
+		return nil
+	}
+
+	replicas := make([]gorm.Dialector, 0, len(replicaAddrs))
+	for _, addr := range replicaAddrs {
+		// 副本同样套上事务计时层：dbresolver 内部 gorm.Open 时即完成包装，
+		// 之后按语句切换到的都是已包装的连接池。
+		replicas = append(replicas,
+			reqtrace.WrapDialector(postgres.Open(postgresDSNFor(addr)), traceCfg, traceStore))
+	}
+	resolver := dbresolver.Register(dbresolver.Config{
+		Replicas:          replicas,
+		Policy:            dbresolver.RandomPolicy{},
+		TraceResolverMode: strings.EqualFold(strings.TrimSpace(os.Getenv("DB_REPLICA_TRACE")), "true"),
+	}).
+		SetMaxOpenConns(maxOpen).
+		SetMaxIdleConns(maxIdle).
+		SetConnMaxLifetime(maxLifetime)
+	if err := db.Use(resolver); err != nil {
+		return fmt.Errorf("install dbresolver for read/write splitting: %w", err)
+	}
+	logger.Infof(context.Background(),
+		"[db] read/write splitting enabled: replicas=%v max_open=%d max_idle=%d max_lifetime=%s",
+		replicaAddrs, maxOpen, maxIdle, maxLifetime)
+	return nil
 }
 
 // resolveStorageProviderPending replaces the "__pending_env__" sentinel in
@@ -904,7 +1081,9 @@ func syncSequences(db *gorm.DB) {
 			`SELECT setval('%s', GREATEST(nextval('%s'), (SELECT COALESCE(MAX(seq_id), 0) FROM %s)))`,
 			seq, seq, table,
 		)
-		if err := db.Exec(sql).Error; err != nil {
+		// setval 是写操作，必须显式走主库：dbresolver 对 raw SQL 无法识别写语义，
+		// 若落到只读副本会报 "cannot execute ... in a read-only transaction"。
+		if err := db.Clauses(dbresolver.Write).Exec(sql).Error; err != nil {
 			logger.Warnf(context.Background(), "Failed to sync sequence %s: %v", seq, err)
 		} else {
 			logger.Infof(context.Background(), "Synced sequence %s with table %s", seq, table)

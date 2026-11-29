@@ -6,7 +6,8 @@ services:
       context: ./frontend
     container_name: WeKnora-frontend
     ports:
-      - "${FRONTEND_PORT:-80}:80"
+      # 宿主机 8080 → 容器 80。宿主机 80 端口不占用，预留给其它服务。
+      - "${FRONTEND_PORT:-8080}:80"
     environment:
       - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
       - APP_HOST=${APP_HOST:-app}
@@ -30,13 +31,27 @@ services:
       context: .
       dockerfile: docker/Dockerfile.app
       args:
-        - APK_MIRROR_ARG=${APK_MIRROR_ARG:-}
+        APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
+        GOPROXY_ARG: ${GOPROXY_ARG:-https://goproxy.cn,direct}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
     container_name: WeKnora-app
     ports:
-      - "${APP_PORT:-8080}:8080"
+      # 直连后端端口，仅用于调试/API 直调；站点统一入口是 frontend 的 8080。
+      # 默认 8081 是为了不和 frontend 的宿主机 8080 冲突。
+      - "${APP_PORT:-8081}:8080"
     volumes:
       - data-files:/data/files
       - docreader-tmp:/tmp/docreader:ro
+      # 全链路追踪 JSONL（ZILAN_TRACE_SINK_PATH 默认 /app/logs/trace）与
+      # 应用日志（LOG_PATH）。不挂载则容器重建后耗时明细全部丢失。
+      - app-logs:/app/logs
+      # SQLite 部署（DB_DRIVER=sqlite）的数据目录，DB_PATH 默认指向这里。
+      # PostgreSQL 部署下该卷为空，不影响任何行为。
+      - sqlite-data:/data/db
+      # 备份目标目录（WEKNORA_BACKUP_STORAGE_PROVIDER=local 时使用）。
+      # 生产建议改挂独立磁盘/异机存储，避免与主存储同盘失效。
+      - backup-data:/data/backups
       - ./config/config.yaml:/app/config/config.yaml
       # Optional: mount custom skills directory (allows adding skills without rebuilding image)
       - ./skills/preloaded:/app/skills/preloaded
@@ -67,8 +82,11 @@ services:
       # 日志级别，默认debug
       - LOG_LEVEL=${LOG_LEVEL:-debug}
       # 日志文件路径（留空则只输出 stdout）；LLM_DEBUG_LOG 开启时同目录写 llm_debug.log
+      # 建议设 /app/logs/zilan.log —— 该目录已挂载 app-logs 卷，容器重建不丢日志。
       - LOG_PATH=${LOG_PATH:-}
-      # 自定义日志格式模板（留空用内置默认格式）
+      # 自定义日志格式模板（留空用内置默认格式）。
+      # 注意：代码优先读 ZILAN_LOG_FORMAT，LOG_FORMAT 是旧名兼容回退（会打废弃告警）。
+      - ZILAN_LOG_FORMAT=${ZILAN_LOG_FORMAT:-}
       - LOG_FORMAT=${LOG_FORMAT:-}
       # LLM 调试日志：true 写 LOG_PATH 同目录 llm_debug.log，或指定路径；留空关闭
       - LLM_DEBUG_LOG=${LLM_DEBUG_LOG:-false}
@@ -122,8 +140,40 @@ services:
       - DB_USER=${DB_USER:-}
       - DB_PASSWORD=${DB_PASSWORD:-}
       - DB_NAME=${DB_NAME:-}
-      # SQLite 驱动时使用（DB_DRIVER=sqlite）；postgres 驱动忽略
-      # - DB_PATH=${DB_PATH:-}
+      # PostgreSQL TLS：公网/托管实例通常要求 require 或 verify-full
+      - DB_SSLMODE=${DB_SSLMODE:-disable}
+      # 只读副本（读写分离）：逗号分隔 host:port，留空则单节点
+      - DB_REPLICAS=${DB_REPLICAS:-}
+      - DB_REPLICA_TRACE=${DB_REPLICA_TRACE:-false}
+      - DB_MAX_OPEN_CONNS=${DB_MAX_OPEN_CONNS:-50}
+      - DB_MAX_IDLE_CONNS=${DB_MAX_IDLE_CONNS:-10}
+      - DB_CONN_MAX_LIFETIME=${DB_CONN_MAX_LIFETIME:-10m}
+      # SQLite 驱动时使用（DB_DRIVER=sqlite）；postgres 驱动忽略。
+      # 默认落在已挂载的 sqlite-data 卷内，容器重建数据不丢。
+      - DB_PATH=${DB_PATH:-/data/db/zilan.db}
+      # ========== 全链路耗时与数据库操作追踪（reqtrace）==========
+      # 记录每个 HTTP 请求的分段耗时、TTFB、错误，以及该请求触发的每一条 SQL
+      # （耗时/表名/影响行数/错误）与事务 BEGIN/COMMIT 耗时。
+      # 只记录占位符形式的 SQL，绝不记录绑定参数值。
+      - ZILAN_TRACE_ENABLED=${ZILAN_TRACE_ENABLED:-true}
+      # JSONL 输出目录（按天切分）；置空则只保留内存缓冲与聚合统计。
+      - ZILAN_TRACE_SINK_PATH=${ZILAN_TRACE_SINK_PATH:-/app/logs/trace}
+      # 采样率 0~1。慢请求与错误请求不受采样影响，一定被记录。
+      - ZILAN_TRACE_SAMPLE_RATE=${ZILAN_TRACE_SAMPLE_RATE:-1.0}
+      # 慢请求阈值（毫秒），超过则强制记录并打 Warn 日志
+      - ZILAN_TRACE_SLOW_REQUEST_MS=${ZILAN_TRACE_SLOW_REQUEST_MS:-1000}
+      # 慢 SQL 阈值（毫秒），超过则打慢 SQL 日志
+      - ZILAN_TRACE_SLOW_SQL_MS=${ZILAN_TRACE_SLOW_SQL_MS:-200}
+      # 内存保留的最近链路条数，供 /system/admin/traces 查询
+      - ZILAN_TRACE_MEMORY_TRACES=${ZILAN_TRACE_MEMORY_TRACES:-500}
+      # 单条链路的 span 上限，超出计数丢弃（防超大请求撑爆内存）
+      - ZILAN_TRACE_MAX_SPANS=${ZILAN_TRACE_MAX_SPANS:-4000}
+      # false 则只留操作类型/表名/耗时，不落 SQL 文本
+      - ZILAN_TRACE_SQL_TEXT=${ZILAN_TRACE_SQL_TEXT:-true}
+      # 完全跳过追踪的路径前缀（逗号分隔）
+      - ZILAN_TRACE_SKIP_PATHS=${ZILAN_TRACE_SKIP_PATHS:-/assets/,/health,/favicon.ico,/swagger/}
+      # true 则每个请求额外打一条摘要到应用日志（默认只落 JSONL，避免刷屏）
+      - ZILAN_TRACE_STDOUT=${ZILAN_TRACE_STDOUT:-false}
       # ========== Langfuse (optional observability) ==========
       # Enabled automatically when LANGFUSE_PUBLIC_KEY + LANGFUSE_SECRET_KEY are set.
       # See docs/Langfuse集成.md for the full list of tuning knobs.
@@ -186,6 +236,7 @@ services:
       - WEAVIATE_SCHEME=${WEAVIATE_SCHEME:-}
       - WEAVIATE_AUTH_ENABLED=${WEAVIATE_AUTH_ENABLED:-}
       - WEAVIATE_API_KEY=${WEAVIATE_API_KEY:-}
+      - WEAVIATE_COLLECTION=${WEAVIATE_COLLECTION:-}
       - DORIS_ADDR=${DORIS_ADDR:-}
       - DORIS_HTTP_PORT=${DORIS_HTTP_PORT:-}
       - DORIS_DATABASE=${DORIS_DATABASE:-}
@@ -261,6 +312,7 @@ services:
       - REDIS_DB=${REDIS_DB:-}
       - REDIS_PREFIX=${REDIS_PREFIX:-}
       # Redis TLS（托管 Redis 加密传输；REDIS_USE_TLS=true 时生效，详见 .env.example）
+      - REDIS_USE_TLS=${REDIS_USE_TLS:-false}
       - REDIS_TLS_SERVER_NAME=${REDIS_TLS_SERVER_NAME:-}
       - REDIS_TLS_INSECURE_SKIP_VERIFY=${REDIS_TLS_INSECURE_SKIP_VERIFY:-}
       # Redis 频道命名空间后缀（多部署共享同一 Redis 时隔离用）
@@ -335,7 +387,6 @@ services:
       - WEKNORA_ASYNQ_SHARED_CONCURRENCY=${WEKNORA_ASYNQ_SHARED_CONCURRENCY:-6}
       - WEKNORA_WIKI_ASYNQ_CONCURRENCY=${WEKNORA_WIKI_ASYNQ_CONCURRENCY:-8}
       - WEKNORA_MODEL_MAX_CONCURRENCY=${WEKNORA_MODEL_MAX_CONCURRENCY:-32}
-      - APK_MIRROR_ARG=${APK_MIRROR_ARG:-}
       - WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL=${WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL:-}
       # ========== OIDC 认证（可选，OIDC_AUTH_ENABLE=true 启用，详见 .env.example）==========
       - OIDC_AUTH_ENABLE=${OIDC_AUTH_ENABLE:-false}
@@ -350,6 +401,65 @@ services:
       - OIDC_AUTH_SCOPES=${OIDC_AUTH_SCOPES:-}
       - OIDC_USER_INFO_MAPPING_USER_NAME=${OIDC_USER_INFO_MAPPING_USER_NAME:-}
       - OIDC_USER_INFO_MAPPING_EMAIL=${OIDC_USER_INFO_MAPPING_EMAIL:-}
+      # ========== 注册/登录验证码通道（默认 log 开发模式，不真发信）==========
+      # provider=log（默认，验证码写服务端日志）/ smtp（真实发信）
+      - WEKNORA_AUTH_EMAIL_PROVIDER=${WEKNORA_AUTH_EMAIL_PROVIDER:-log}
+      # 常见服务商预设：qq / 163 / 126 / gmail / exmail / aliyun / outlook
+      - WEKNORA_AUTH_EMAIL_SMTP_PRESET=${WEKNORA_AUTH_EMAIL_SMTP_PRESET:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_HOST=${WEKNORA_AUTH_EMAIL_SMTP_HOST:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_PORT=${WEKNORA_AUTH_EMAIL_SMTP_PORT:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_USERNAME=${WEKNORA_AUTH_EMAIL_SMTP_USERNAME:-}
+      # 授权码/应用专用密码，不是邮箱登录密码
+      - WEKNORA_AUTH_EMAIL_SMTP_PASSWORD=${WEKNORA_AUTH_EMAIL_SMTP_PASSWORD:-}
+      - WEKNORA_AUTH_EMAIL_SMTP_FROM=${WEKNORA_AUTH_EMAIL_SMTP_FROM:-}
+      # 短信通道：log（默认）/ aliyun（四项凭证需全部填写）
+      - WEKNORA_AUTH_SMS_PROVIDER=${WEKNORA_AUTH_SMS_PROVIDER:-log}
+      - WEKNORA_AUTH_SMS_ALIYUN_ACCESS_KEY_ID=${WEKNORA_AUTH_SMS_ALIYUN_ACCESS_KEY_ID:-}
+      - WEKNORA_AUTH_SMS_ALIYUN_ACCESS_KEY_SECRET=${WEKNORA_AUTH_SMS_ALIYUN_ACCESS_KEY_SECRET:-}
+      - WEKNORA_AUTH_SMS_ALIYUN_SIGN_NAME=${WEKNORA_AUTH_SMS_ALIYUN_SIGN_NAME:-}
+      - WEKNORA_AUTH_SMS_ALIYUN_TEMPLATE_CODE=${WEKNORA_AUTH_SMS_ALIYUN_TEMPLATE_CODE:-}
+      # 人机验证：slider（滑块拼图，默认）/ text（数字图形）
+      - WEKNORA_AUTH_CAPTCHA_TYPE=${WEKNORA_AUTH_CAPTCHA_TYPE:-slider}
+      - WEKNORA_AUTH_CAPTCHA_LOGIN_REQUIRED=${WEKNORA_AUTH_CAPTCHA_LOGIN_REQUIRED:-true}
+      # ========== 备份与恢复（默认关闭；关闭时备份 API 返回 503）==========
+      - WEKNORA_BACKUP_ENABLED=${WEKNORA_BACKUP_ENABLED:-false}
+      # 备份目标存储：local / minio / s3。务必与主存储用不同实例/桶，
+      # 否则"自己备份自己"无法防主存储故障。
+      - WEKNORA_BACKUP_STORAGE_PROVIDER=${WEKNORA_BACKUP_STORAGE_PROVIDER:-local}
+      # provider=local 时的备份目录（下方已挂载 backup-data 卷）
+      - WEKNORA_BACKUP_STORAGE_LOCAL_PATH=${WEKNORA_BACKUP_STORAGE_LOCAL_PATH:-/data/backups}
+      # provider=minio/s3 时的端点与凭证（桶需预先建好，不会自动创建）
+      - WEKNORA_BACKUP_STORAGE_ENDPOINT=${WEKNORA_BACKUP_STORAGE_ENDPOINT:-}
+      - WEKNORA_BACKUP_STORAGE_ACCESS_KEY=${WEKNORA_BACKUP_STORAGE_ACCESS_KEY:-}
+      - WEKNORA_BACKUP_STORAGE_SECRET_KEY=${WEKNORA_BACKUP_STORAGE_SECRET_KEY:-}
+      - WEKNORA_BACKUP_STORAGE_BUCKET=${WEKNORA_BACKUP_STORAGE_BUCKET:-}
+      - WEKNORA_BACKUP_STORAGE_USE_SSL=${WEKNORA_BACKUP_STORAGE_USE_SSL:-}
+      - WEKNORA_BACKUP_STORAGE_PATH_PREFIX=${WEKNORA_BACKUP_STORAGE_PATH_PREFIX:-backups}
+      # 备份窗口（6 字段秒级 cron，默认每日 03:00）
+      - WEKNORA_BACKUP_SCHEDULE=${WEKNORA_BACKUP_SCHEDULE:-0 0 3 * * *}
+      # GFS 保留策略：日备 N 天 / 周备 N 周 / 月备 N 月
+      - WEKNORA_BACKUP_RETENTION_DAILY=${WEKNORA_BACKUP_RETENTION_DAILY:-7}
+      - WEKNORA_BACKUP_RETENTION_WEEKLY=${WEKNORA_BACKUP_RETENTION_WEEKLY:-4}
+      - WEKNORA_BACKUP_RETENTION_MONTHLY=${WEKNORA_BACKUP_RETENTION_MONTHLY:-6}
+      - WEKNORA_BACKUP_COMPRESSION=${WEKNORA_BACKUP_COMPRESSION:-gzip}
+      # 备份元数据静态加密（依赖 SYSTEM_AES_KEY；密钥丢失则备份不可恢复）
+      - WEKNORA_BACKUP_ENCRYPT=${WEKNORA_BACKUP_ENCRYPT:-false}
+      # 空间删除前自动做最后一次快照（提供误删找回窗口）
+      - WEKNORA_BACKUP_PRE_DELETE_SNAPSHOT=${WEKNORA_BACKUP_PRE_DELETE_SNAPSHOT:-true}
+      # 备份并发度（留空走代码默认）
+      - WEKNORA_BACKUP_CONCURRENCY_TENANTS=${WEKNORA_BACKUP_CONCURRENCY_TENANTS:-}
+      - WEKNORA_BACKUP_CONCURRENCY_OBJECTS=${WEKNORA_BACKUP_CONCURRENCY_OBJECTS:-}
+      # ========== 其它部署相关 ==========
+      # 声明式内置模型配置文件路径（留空走 config/builtin_models.yaml 默认查找）
+      - BUILTIN_MODELS_CONFIG=${BUILTIN_MODELS_CONFIG:-}
+      # Lite 版内嵌前端静态目录（标准版由 frontend 容器提供，留空即可）
+      - WEKNORA_WEB_DIR=${WEKNORA_WEB_DIR:-}
+      # jieba 词典目录（留空走内置路径）
+      - JIEBA_DICT_DIR=${JIEBA_DICT_DIR:-}
+      # 出站连接拨号超时（Go duration，留空走代码默认）
+      - WEKNORA_OUTBOUND_DIAL_TIMEOUT=${WEKNORA_OUTBOUND_DIAL_TIMEOUT:-}
+      # 备份元数据里记录的部署版本标识（留空自动取构建版本）
+      - APP_VERSION=${APP_VERSION:-}
     depends_on:
       redis:
         condition: service_started
@@ -381,7 +491,10 @@ services:
       context: .
       dockerfile: docker/Dockerfile.docreader
       args:
-        - APT_MIRROR=${APT_MIRROR:-}
+        # 注意：docreader 的 Dockerfile 用 sed 直接替换 "http://deb.debian.org"，
+      # 因此这里必须带协议头，否则会拼出非法 URI 导致 apt 全挂。
+      - APT_MIRROR=${APT_MIRROR:-http://mirrors.aliyun.com}
+      - PIP_INDEX_URL=${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
     container_name: WeKnora-docreader
     # docreader gRPC ships without auth/TLS and is only consumed by the app
     # container over the WeKnora-network (DOCREADER_ADDR defaults to
@@ -470,6 +583,25 @@ services:
       - DOCREADER_PDF_MIN_CHART_REGION_CHARS=${DOCREADER_PDF_MIN_CHART_REGION_CHARS:-}
       - DOCREADER_PDF_MAX_CHART_REGION_AREA=${DOCREADER_PDF_MAX_CHART_REGION_AREA:-}
       - DOCREADER_PDF_MAX_FIGURE_HEIGHT_RATIO=${DOCREADER_PDF_MAX_FIGURE_HEIGHT_RATIO:-}
+      # 逐块 bbox 溯源（FR-21 单元格级定位依赖，默认 true）
+      - DOCREADER_PDF_SOURCE_BOXES=${DOCREADER_PDF_SOURCE_BOXES:-true}
+      # 写入 metadata 的页面分类明细条数上限（默认 200，防 metadata 膨胀）
+      - DOCREADER_PDF_PAGE_CLASSES_LIMIT=${DOCREADER_PDF_PAGE_CLASSES_LIMIT:-200}
+      # ========== 扫描页图像前处理（默认全关，保证既有部署解析结果不变）==========
+      # 总开关：off（默认）/ auto（按页面质量评分自动决定）/ always（全部页都处理）
+      - DOCREADER_PREPROCESS_MODE=${DOCREADER_PREPROCESS_MODE:-off}
+      # 去噪（中值滤波）：sigma 0.1~5.0
+      - DOCREADER_PREPROCESS_DENOISE_ENABLED=${DOCREADER_PREPROCESS_DENOISE_ENABLED:-false}
+      - DOCREADER_PREPROCESS_DENOISE_SIGMA=${DOCREADER_PREPROCESS_DENOISE_SIGMA:-1.0}
+      # 纠偏：ang_tol 0~90 度搜索范围，min_score 0~1 置信度门槛（需 numpy）
+      - DOCREADER_PREPROCESS_DESKEW_ENABLED=${DOCREADER_PREPROCESS_DESKEW_ENABLED:-false}
+      - DOCREADER_PREPROCESS_DESKEW_ANG_TOL=${DOCREADER_PREPROCESS_DESKEW_ANG_TOL:-15.0}
+      - DOCREADER_PREPROCESS_DESKEW_MIN_SCORE=${DOCREADER_PREPROCESS_DESKEW_MIN_SCORE:-0.5}
+      # 对比度增强：clip 0~5
+      - DOCREADER_PREPROCESS_CONTRAST_ENABLED=${DOCREADER_PREPROCESS_CONTRAST_ENABLED:-false}
+      - DOCREADER_PREPROCESS_CONTRAST_CLIP=${DOCREADER_PREPROCESS_CONTRAST_CLIP:-2.0}
+      # 白边留白比例 0~0.2（防边缘字符被裁）
+      - DOCREADER_PREPROCESS_PAD=${DOCREADER_PREPROCESS_PAD:-0.015}
     healthcheck:
       test: ["CMD", "grpc_health_probe", "-addr=localhost:50051"]
       interval: 30s
@@ -1012,6 +1144,12 @@ volumes:
   postgres-data:
   data-files:
   docreader-tmp:
+  # 应用日志 + 全链路追踪 JSONL（ZILAN_TRACE_SINK_PATH）
+  app-logs:
+  # SQLite 部署的数据目录（DB_PATH）；PostgreSQL 部署下为空卷
+  sqlite-data:
+  # 本地备份目标目录（WEKNORA_BACKUP_STORAGE_LOCAL_PATH）
+  backup-data:
   minio_data:
   neo4j-data:
   qdrant_data:

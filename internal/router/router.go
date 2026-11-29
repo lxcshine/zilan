@@ -20,6 +20,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/middleware"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
+	"github.com/Tencent/WeKnora/internal/tracing/reqtrace"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 
 	_ "github.com/Tencent/WeKnora/docs" // swagger docs
@@ -129,6 +130,9 @@ func NewRouter(params RouterParams) *gin.Engine {
 
 	// 基础中间件（不需要认证）
 	r.Use(middleware.RequestID())
+	// 全链路耗时追踪：紧跟 RequestID（需要 request_id），且必须在 Auth 之前，
+	// 这样鉴权、审计等中间件的耗时也会计入同一条链路。
+	r.Use(reqtrace.Middleware())
 	r.Use(middleware.Language())
 	r.Use(middleware.Logger())
 	r.Use(middleware.Recovery())
@@ -205,6 +209,9 @@ func NewRouter(params RouterParams) *gin.Engine {
 	// nil (e.g. lite mode without DB), so the rbac path degrades to
 	// "log to stderr only" instead of crashing.
 	r.Use(middleware.AuditServiceProvider(params.AuditLogService))
+
+	// 全局中间件链到此走完，打一个时间点，把中间件开销与业务 handler 开销分开。
+	r.Use(reqtrace.MarkChainReady())
 
 	// 需要认证的API路由
 	v1 := r.Group("/api/v1")

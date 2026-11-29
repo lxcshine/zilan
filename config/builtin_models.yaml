@@ -30,6 +30,11 @@
 # ----- Example: env-driven entries — uncomment and adapt --------------------
 #
 builtin_models:
+  # ---- 问答（LLM）：默认开启思考模式 ----
+  # 火山方舟的推理型模型在**不传 thinking 字段**时默认走思考模式，
+  # 因此这里刻意不写 extra_config.thinking —— 问答保持思考开启。
+  # （若要关掉，加 extra_config: { thinking_control: thinking_type } 并让
+  #   请求侧传 Thinking=false；这是逐请求开关，不适合在此写死。）
   - id: builtin-llm-default
     type: KnowledgeQA          # KnowledgeQA | Embedding | Rerank | VLLM | ASR
     source: remote             # remote (default) | local | ...
@@ -40,6 +45,7 @@ builtin_models:
       api_key: ${LLM_API_KEY}
       provider: ${LLM_PROVIDER}  # openai | generic | aliyun | moonshot | ...
 
+  # ---- 向量化（Embedding）：RAG 检索必需 ----
   - id: builtin-embedding-default
     type: Embedding
     source: remote
@@ -50,8 +56,27 @@ builtin_models:
       api_key: ${EMBEDDING_API_KEY}
       provider: ${EMBEDDING_PROVIDER}
       embedding_parameters:
-        dimension: 1536
+        # 必须与模型实际维度一致，否则建向量索引时报维度不匹配。
+        # 控制台可查；改维度后需重建知识库索引。
+        dimension: ${EMBEDDING_DIMENSION}
         truncate_prompt_tokens: 0
+
+  # ---- 视觉模型（VLM）：扫描件 OCR / 图片理解 ----
+  # ⚠️ 必须关闭思考模式：推理型 VLM 会把 max_tokens 全花在 reasoning 上，
+  #    导致 content 返回空。extra_config.thinking 是全链路唯一生效的开关，
+  #    客户端会据此发送 {"thinking": {"type": "disabled"}}。
+  - id: builtin-vllm-ocr
+    type: VLLM
+    source: remote
+    is_default: true
+    name: ${VLM_MODEL_NAME}
+    parameters:
+      base_url: ${VLM_BASE_URL}
+      api_key: ${VLM_API_KEY}
+      provider: ${VLM_PROVIDER}
+      supports_vision: true
+      extra_config:
+        thinking: disabled
 
   - id: builtin-rerank-default
     type: Rerank
