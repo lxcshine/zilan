@@ -78,9 +78,15 @@ builtin_models:
       extra_config:
         thinking: disabled
 
+  # ---- 重排（Rerank）：召回结果精排，RAG 质量关键一环 ----
+  # 对接硅基流动 Qwen3-VL-Reranker-8B（OpenAI 兼容的 /rerank 协议）。
+  # API Key 一律通过 .env 的 RERANK_API_KEY 注入，绝不写进本文件或代码仓库。
   - id: builtin-rerank-default
     type: Rerank
     source: remote
+    is_default: true
+    name: ${RERANK_MODEL_NAME}
+    description: 内置重排模型（硅基流动 Qwen3-VL-Reranker-8B），对召回结果按语义相关性精排
     parameters:
       base_url: ${RERANK_BASE_URL}
       api_key: ${RERANK_API_KEY}

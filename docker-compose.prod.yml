@@ -233,6 +233,12 @@ services:
       - EMBEDDING_API_KEY=${EMBEDDING_API_KEY}
       - EMBEDDING_MODEL_NAME=${EMBEDDING_MODEL_NAME:-doubao-embedding-large-text-250515}
       - EMBEDDING_DIMENSION=${EMBEDDING_DIMENSION:-2048}
+      # ---------- 重排模型（ReRank · 硅基流动 Qwen3-VL-Reranker-8B）----------
+      # API Key 只从宿主机 .env 注入，绝不写进仓库文件。
+      - RERANK_BASE_URL=${RERANK_BASE_URL:-https://api.siliconflow.cn/v1}
+      - RERANK_API_KEY=${RERANK_API_KEY}
+      - RERANK_PROVIDER=${RERANK_PROVIDER:-openai}
+      - RERANK_MODEL_NAME=${RERANK_MODEL_NAME:-Qwen/Qwen3-VL-Reranker-8B}
       - BUILTIN_MODELS_CONFIG=/app/config/builtin_models.yaml
       - BATCH_EMBED_SIZE=${BATCH_EMBED_SIZE:-}
       - VLM_HTTP_TIMEOUT_SECONDS=${VLM_HTTP_TIMEOUT_SECONDS:-600}
