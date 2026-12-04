@@ -1,0 +1,15 @@
+// 响应式断点令牌（唯一事实源）
+// 通过 vite.config.ts 的 css.preprocessorOptions.less.additionalData 自动注入到
+// 所有 .less 与 <style lang="less"> 中，因此组件内可直接使用 @bp-* 变量。
+//
+// 档位与 docs/移动端与平板适配方案.md §2.1 严格一致：
+//   phone             < 768
+//   tablet-portrait   768 – 1023
+//   tablet-landscape  1024 – 1279
+//   desktop           >= 1280
+@bp-phone-max: 767px;
+@bp-tablet-portrait-min: 768px;
+@bp-tablet-portrait-max: 1023px;
+@bp-tablet-landscape-min: 1024px;
+@bp-tablet-landscape-max: 1279px;
+@bp-desktop-min: 1280px;

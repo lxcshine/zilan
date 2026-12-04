@@ -368,6 +368,12 @@ services:
       - WEKNORA_SANDBOX_DOCKER_IMAGE=${WEKNORA_SANDBOX_DOCKER_IMAGE:-wechatopenai/weknora-sandbox:${WEKNORA_VERSION:-latest}}
       # Agent LLM call timeout
       - WEKNORA_AGENT_LLM_TIMEOUT=${WEKNORA_AGENT_LLM_TIMEOUT:-}
+      # ========== 网页摘要（Web Reader / Scrapling 抓取微服务）==========
+      # 抓取服务地址（compose 内网默认 http://scraper:8000）；置空则网页摘要
+      # 与 web_fetch 工具自动走 Go 本地 readability 兜底路径
+      - SCRAPER_SERVICE_URL=${SCRAPER_SERVICE_URL:-http://scraper:8000}
+      # 与 scraper 容器的 SCRAPER_TOKEN 保持一致（留空则不鉴权，仅限内网信任环境）
+      - SCRAPER_SERVICE_TOKEN=${SCRAPER_SERVICE_TOKEN:-}
       - WEKNORA_AGENT_TOOL_APPROVAL_TIMEOUT=${WEKNORA_AGENT_TOOL_APPROVAL_TIMEOUT:-}
       # MCP 工具人工审批失败时是否放行（true 放行 / 默认 fail-close 拒绝）
       - WEKNORA_AGENT_TOOL_APPROVAL_FAIL_OPEN=${WEKNORA_AGENT_TOOL_APPROVAL_FAIL_OPEN:-}
@@ -467,11 +473,39 @@ services:
         condition: service_healthy
       docreader:
         condition: service_healthy
+      # 抓取微服务未就绪不影响 app（网页摘要自动走 Go 本地 readability 兜底）
+      scraper:
+        condition: service_started
     networks:
       - WeKnora-network
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  # ---------------------------------------------------------------------------
+  # 网页抓取微服务（借鉴 Scrapling）：curl_cffi TLS 指纹伪装抓取 +
+  # readability 正文抽取 + HTML→Markdown 去噪。供 app 的"网页摘要"
+  # （WebReader）与会话 web_fetch 工具调用；仅在 WeKnora-network 内部
+  # 暴露 8000，不映射宿主机端口。构建上下文必须是仓库根目录（Dockerfile
+  # 需要 COPY Scrapling-main 源码与 scraper/requirements.txt）。
+  # ---------------------------------------------------------------------------
+  scraper:
+    image: wechatopenai/weknora-scraper:${WEKNORA_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: scraper/Dockerfile
+      args:
+        - PIP_INDEX_URL=${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+    container_name: WeKnora-scraper
+    expose:
+      - "8000"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      # 服务间鉴权令牌，须与 app 的 SCRAPER_SERVICE_TOKEN 一致（留空则不校验）
+      - SCRAPER_TOKEN=${SCRAPER_SERVICE_TOKEN:-}
+    networks:
+      - WeKnora-network
+    restart: unless-stopped
 
   # Sandbox 镜像：仅用于 build/pull，非常驻服务；app 执行 Skills 时按需 docker run 该镜像，用毕即释
   sandbox:

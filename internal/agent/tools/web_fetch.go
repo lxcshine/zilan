@@ -20,6 +20,8 @@ import (
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/utils"
+
+	"github.com/Tencent/WeKnora/internal/infrastructure/web_scraper"
 )
 
 const (
@@ -29,28 +31,29 @@ const (
 
 var webFetchTool = BaseTool{
 	name: ToolWebFetch,
-	description: `Fetch detailed web content from previously discovered short wN web page IDs and analyze it with an LLM.
+	description: `Fetch detailed web content from a full http/https URL and analyze it with an LLM.
 
 ## Usage
-- Receive one or more {url: "wN", prompt} combinations; the field name stays url, but its value is the short page ID
-- Fetch web page content and convert to Markdown text
+- Receive one or more {url, prompt} combinations; url is the full page URL (e.g. from web_search results)
+- Fetch web page content and convert to Markdown text (Scrapling scraper service when configured, chromedp/HTTP otherwise)
 - Use prompt to call small model for analysis and summary (if model is available)
 - Return summary result and original content fragment
 
 ## When to Use
 - **MANDATORY**: After web_search returns results, if content is truncated or incomplete, use web_fetch to get full page content
-- When web_search snippet is insufficient for answering the question`,
+- When web_search snippet is insufficient for answering the question
+- When the user directly asks to read or summarize a specific web page URL`,
 	schema: utils.GenerateSchema[WebFetchInput](),
 }
 
 // WebFetchInput defines the input parameters for web fetch tool
 type WebFetchInput struct {
-	Items []WebFetchItem `json:"items" jsonschema:"Batch fetch tasks, each containing a short wN web page ID and prompt"`
+	Items []WebFetchItem `json:"items" jsonschema:"Batch fetch tasks, each containing a full page URL and prompt"`
 }
 
 // WebFetchItem represents a single web fetch task
 type WebFetchItem struct {
-	URL    string `json:"url" jsonschema:"Short wN web page ID from web_search results"`
+	URL    string `json:"url" jsonschema:"Full http/https page URL (e.g. from web_search results)"`
 	Prompt string `json:"prompt" jsonschema:"Prompt for analyzing the fetched web page content"`
 }
 
@@ -82,10 +85,12 @@ type WebFetchTool struct {
 	BaseTool
 	client    *http.Client
 	chatModel chat.Chat
+	scraper   *web_scraper.Client
 }
 
-// NewWebFetchTool creates a new web_fetch tool instance
-func NewWebFetchTool(chatModel chat.Chat) *WebFetchTool {
+// NewWebFetchTool creates a new web_fetch tool instance.
+// scraper 可为 nil（未配置抓取服务时走 chromedp/HTTP 原有路径）。
+func NewWebFetchTool(chatModel chat.Chat, scraper *web_scraper.Client) *WebFetchTool {
 	// Use SSRF-safe HTTP client to prevent redirect-based SSRF attacks
 	ssrfConfig := utils.DefaultSSRFSafeHTTPClientConfig()
 	ssrfConfig.Timeout = webFetchTimeout
@@ -94,6 +99,7 @@ func NewWebFetchTool(chatModel chat.Chat) *WebFetchTool {
 		BaseTool:  webFetchTool,
 		client:    utils.NewSSRFSafeHTTPClient(ssrfConfig),
 		chatModel: chatModel,
+		scraper:   scraper,
 	}
 }
 
@@ -316,7 +322,7 @@ func (t *WebFetchTool) executeFetch(
 ) (string, map[string]interface{}, error) {
 	logger.Infof(ctx, "[Tool][WebFetch] Fetching URL: %s", displayURL)
 
-	htmlContent, method, err := t.fetchHTMLContent(ctx, vp)
+	textContent, method, err := t.fetchContent(ctx, vp)
 	if err != nil {
 		logger.Errorf(ctx, "[Tool][WebFetch] 获取页面失败 url=%s err=%v", vp.URL, err)
 		return fmt.Sprintf("URL: %s\nError: %v\n", displayURL, err),
@@ -326,8 +332,6 @@ func (t *WebFetchTool) executeFetch(
 				"error":  err.Error(),
 			}, err
 	}
-
-	textContent := t.convertHTMLToText(htmlContent)
 
 	resultData := map[string]interface{}{
 		"url":            displayURL,
@@ -413,6 +417,35 @@ func (t *WebFetchTool) buildOutputText(params webFetchParams, content string, su
 	}
 
 	return builder.String()
+}
+
+// fetchContent 抓取页面正文：优先 Scrapling 抓取服务（TLS 指纹伪装 + readability
+// 正文抽取，直接返回 Markdown），失败/未配置时回退 chromedp/HTTP 原有路径。
+// URL 已在 validateAndResolve 中完成 SSRF 校验与 DNS pinning。
+func (t *WebFetchTool) fetchContent(ctx context.Context, vp *validatedParams) (string, string, error) {
+	if t.scraper.Available() {
+		fetchCtx, cancel := context.WithTimeout(ctx, webFetchTimeout)
+		defer cancel()
+		res, err := t.scraper.Fetch(fetchCtx, &web_scraper.FetchRequest{
+			URL:      vp.URL,
+			Timeout:  60,
+			Proxy:    web_scraper.OutboundProxyFor(vp.URL),
+			MaxChars: webFetchMaxChars,
+		})
+		if err == nil && strings.TrimSpace(res.Markdown) != "" {
+			logger.Debugf(ctx, "[Tool][WebFetch] Scrapling 抓取成功 url=%s chars=%d", vp.URL, res.ContentLength)
+			return res.Markdown, "scrapling", nil
+		}
+		if err != nil {
+			logger.Warnf(ctx, "[Tool][WebFetch] Scrapling 抓取失败，回退原有路径 url=%s err=%v", vp.URL, err)
+		}
+	}
+
+	html, method, err := t.fetchHTMLContent(ctx, vp)
+	if err != nil {
+		return "", "", err
+	}
+	return t.convertHTMLToText(html), method, nil
 }
 
 // fetchHTMLContent fetches the HTML content for a web fetch item using pinned IP (DNS pinning).

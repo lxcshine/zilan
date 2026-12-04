@@ -39,10 +39,10 @@
             </transition>
         </div>
 
-        <!-- 网页摘要：预填 prompt + 聚焦 -->
+        <!-- 网页摘要：打开 URL 输入弹窗，直调后端阅读管线（抓取+LLM 摘要） -->
         <div class="quick-actions__item-wrap">
             <button type="button" class="quick-actions__item" :aria-label="t('quickActions.webSummary')"
-                :title="t('quickActions.webSummary')" @click="$emit('prefill', t('quickActions.webSummaryPrompt'))">
+                :title="t('quickActions.webSummary')" @click="$emit('web-summary')">
                 <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor"
                     stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <circle cx="12" cy="12" r="9" />
@@ -79,6 +79,7 @@ const emit = defineEmits<{
     (e: 'files', files: File[]): void
     (e: 'prefill', text: string): void
     (e: 'create-kb'): void
+    (e: 'web-summary'): void
 }>()
 
 const fileInputRef = ref<HTMLInputElement>()

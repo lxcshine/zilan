@@ -1,0 +1,17 @@
+{
+  "name": "zilan-mobile",
+  "version": "0.7.1",
+  "private": true,
+  "type": "module",
+  "description": "Zilan Android WebView shell (Capacitor)",
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/app": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/keyboard": "^7.0.0",
+    "@capacitor/status-bar": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0"
+  }
+}

@@ -416,6 +416,12 @@ const protectedFileFailureCache = protectedFileCacheState.failures;
 const protectedFileInflight = protectedFileCacheState.inflight;
 const PROTECTED_FILE_RETRY_COOLDOWN_MS = 5000;
 
+// 图片代理 URL 的版本标记。
+// 历史问题：edge 网关曾把 `/files?file_path=...` 301 重定向到 `/files/`，
+// 浏览器会把 301 缓存下来，即使服务端修好后仍会沿用旧跳转，导致图片继续不显示。
+// 变更该值即可让所有图片请求换用新 URL，绕过任何已缓存的重定向。
+const PROTECTED_FILE_PROXY_VERSION = '2';
+
 function getProtectedFileRequestHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
   try {
@@ -540,7 +546,7 @@ export async function hydrateProtectedFileImages(
         ? `/api/v1/knowledge-bases/${encodeURIComponent(kbId)}/files`
         : '/files';
     const requestURL = isProviderScheme
-      ? `${fileProxyBase}?${new URLSearchParams({ file_path: sourceURL }).toString()}`
+      ? `${fileProxyBase}?${new URLSearchParams({ file_path: sourceURL, _v: PROTECTED_FILE_PROXY_VERSION }).toString()}`
       : sourceURL;
 
     const isProxyRequest =

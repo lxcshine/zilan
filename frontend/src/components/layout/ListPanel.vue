@@ -2,8 +2,9 @@
     <!-- 二级列表栏（264px，PRD ui-layout-visual-redesign §5）：内容随 Rail 模式联动。
          问答模式的历史会话逻辑完整迁移自旧 menu.vue（会话桶、来源筛选、批量管理），
          其余模式为轻量对象列表。折叠（⌘B / Rail 点击）时整体收起为拖拽展开条。 -->
-    <aside class="list-panel" :class="{ 'list-panel--collapsed': uiStore.sidebarCollapsed }">
-        <template v-if="!uiStore.sidebarCollapsed">
+    <aside class="list-panel"
+        :class="{ 'list-panel--collapsed': uiStore.sidebarCollapsed && !disableCollapse }">
+        <template v-if="disableCollapse || !uiStore.sidebarCollapsed">
             <!-- 模式标题行 + 折叠按钮 -->
             <div class="list-panel__header">
                 <span class="list-panel__title">{{ panelTitle }}</span>
@@ -232,6 +233,7 @@
 import { storeToRefs } from 'pinia';
 import { onMounted, onUnmounted, watch, computed, ref, h, nextTick } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { getBreakpoint } from '@/composables/useBreakpoint';
 import { getSessionsList, batchDelSessions, deleteAllSessions, getSession } from "@/api/chat/index";
 import { listAllIMChannels } from '@/api/agent/index';
 import SessionSidebarRow from '../SessionSidebarRow.vue';
@@ -300,6 +302,10 @@ import dingtalkLogo from '@/assets/img/im/dingtalk.svg';
 import mattermostLogo from '@/assets/img/im/mattermost.svg';
 import wechatLogo from '@/assets/img/im/wechat.svg';
 import qqbotLogo from '@/assets/img/im/qqbot.png';
+
+// 抽屉容器内使用时禁用折叠（docs/移动端与平板适配方案.md §2.4.1 / §4.3）：
+// 手机与平板竖屏不读写 sidebar_collapsed，避免与桌面偏好互相污染。
+const props = withDefaults(defineProps<{ disableCollapse?: boolean }>(), { disableCollapse: false });
 
 const PLATFORM_LOGO: Record<string, string> = {
     wecom: wecomLogo,
@@ -915,8 +921,9 @@ const handleSessionMutation = (event: Event) => {
 };
 
 onMounted(async () => {
-    // PRD §3.2 断点行为：768–1023px 列表栏默认折叠（小屏画布优先）
-    if (typeof window !== 'undefined' && window.innerWidth < 1024 && !uiStore.sidebarCollapsed) {
+    // PRD §3.2 断点行为：tablet-landscape（1024–1279）列表栏默认折叠（小屏画布优先）。
+    // phone / tablet-portrait 列表栏以抽屉形态呈现，不读写 sidebar_collapsed（docs §2.4.1）。
+    if (!props.disableCollapse && getBreakpoint().isTabletLandscape && !uiStore.sidebarCollapsed) {
         uiStore.collapseSidebar();
     }
 
@@ -948,6 +955,15 @@ onMounted(async () => {
 onUnmounted(() => {
     window.removeEventListener(SESSION_MUTATION_EVENT, handleSessionMutation);
 });
+
+// 首次挂载即按当前路由同步工作模式：登录后默认落地新对话页时，
+// 避免上一次会话残留的知识库模式导致 Rail 高亮与列表内容不一致。
+watch(() => route.name, () => {
+    const mode = resolveModeFromRoute(route);
+    if (mode && uiStore.activeMode !== mode) {
+        uiStore.setActiveMode(mode);
+    }
+}, { immediate: true });
 
 watch([() => route.name, () => route.params], (newvalue, oldvalue) => {
     // 路由 → 工作模式联动（settings 等非模式路由保持上一次模式）

@@ -1,4 +1,4 @@
-package service
+﻿package service
 
 import (
 	"context"
@@ -280,8 +280,13 @@ func (s *userService) provisionUser(ctx context.Context, username, email, phone,
 		PasswordHash: string(hashedPassword),
 		TenantID:     0,
 		IsActive:     true,
-		CreatedAt:    time.Now(),
-		UpdatedAt:    time.Now(),
+		// 新注册用户一律是普通用户（IsSystemAdmin 保持零值 false），
+		// 且默认允许上传/删除文件；只有系统管理员显式关闭才受限。
+		// 这里显式赋 true，不依赖 GORM 对零值 + default 标签的隐式省略。
+		CanUpload: true,
+		CanDelete: true,
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
 	}
 	if createdTenant != nil {
 		user.TenantID = createdTenant.ID
@@ -816,6 +821,71 @@ func (s *userService) AdminResetPassword(ctx context.Context, userID string, new
 	}
 
 	return s.tokenRepo.RevokeTokensByUserID(ctx, userID)
+}
+
+// ListAllUsersForAdmin 供系统管理员「用户管理」页面使用：分页列出全部用户，
+// 附带总数与普通用户数。鉴权在 HTTP 边界（SystemAdmin 守卫）完成。
+func (s *userService) ListAllUsersForAdmin(
+	ctx context.Context, keyword string, offset, limit int,
+) ([]*types.User, int64, int64, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 20
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	return s.userRepo.ListAllUsers(ctx, keyword, offset, limit)
+}
+
+// DeleteUserByAdmin 由系统管理员删除普通用户。
+//
+// 安全约束（服务层强制，不依赖调用方）：
+//   - 不能删自己；
+//   - 不能删系统管理员（保证唯一管理员账号不会被误删）。
+//
+// 采用软删除（users.deleted_at），与仓储既有语义一致：账号立即无法登录，
+// 历史数据保留可追溯。同时吊销全部令牌，避免已签发的 JWT 在有效期内继续可用。
+func (s *userService) DeleteUserByAdmin(ctx context.Context, userID, actorID string) error {
+	if userID == actorID {
+		return apprepo.ErrCannotDeleteSelf
+	}
+	user, err := s.userRepo.GetUserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if user.IsSystemAdmin {
+		return apprepo.ErrCannotManageAdmin
+	}
+
+	if err := s.userRepo.DeleteUser(ctx, userID); err != nil {
+		return err
+	}
+	// 令牌吊销失败不回滚删除：账号已软删，登录校验会拒绝；
+	// 这里只记录告警，避免因清理失败导致管理员操作整体失败。
+	if err := s.tokenRepo.RevokeTokensByUserID(ctx, userID); err != nil {
+		logger.Warnf(ctx, "DeleteUserByAdmin: revoke tokens failed for %s: %v", userID, err)
+	}
+	return nil
+}
+
+// SetUserFileCapabilities 设置普通用户的上传/删除文件能力。
+// 系统管理员不受该限制，因此拒绝对管理员设置，防止把管理员自己锁死。
+func (s *userService) SetUserFileCapabilities(
+	ctx context.Context, userID string, canUpload, canDelete bool,
+) (*types.User, error) {
+	user, err := s.userRepo.GetUserByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if user.IsSystemAdmin {
+		return nil, apprepo.ErrCannotManageAdmin
+	}
+	if err := s.userRepo.UpdateUserFileCapabilities(ctx, userID, canUpload, canDelete); err != nil {
+		return nil, err
+	}
+	user.CanUpload = canUpload
+	user.CanDelete = canDelete
+	return user, nil
 }
 
 // ValidatePassword validates user password

@@ -1,0 +1,11 @@
+node_modules/
+# 含生产服务器地址等隐私信息，仅保留在本地
+capacitor.config.json
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/assets/public/
+android/capacitor-cordova-android-plugins/
+*.apk
+*.aab

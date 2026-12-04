@@ -1,0 +1,160 @@
+// 移动端 / 平板端全局基线（docs/移动端与平板适配方案.md §3）
+// 重要：本文件所有规则都必须包裹在 max-width 媒体查询内，
+//       desktop（>=1280px）不命中任何一条，保证 Web 桌面端零影响。
+@import './breakpoints.less';
+
+/* ============ 安全区工具类（仅移动/平板档提供） ============ */
+@media (max-width: @bp-tablet-landscape-max) {
+    .safe-bottom {
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+
+    .safe-top {
+        padding-top: env(safe-area-inset-top, 0px);
+    }
+
+    .safe-x {
+        padding-left: env(safe-area-inset-left, 0px);
+        padding-right: env(safe-area-inset-right, 0px);
+    }
+}
+
+/* ============ 移动基线：文字不自动放大 + 触控无延迟 ============ */
+@media (max-width: @bp-tablet-landscape-max) {
+    html,
+    body {
+        -webkit-text-size-adjust: 100%;
+        text-size-adjust: 100%;
+    }
+
+    button,
+    a,
+    [role='button'],
+    .t-btn {
+        touch-action: manipulation;
+    }
+}
+
+/* ============ 高度体系：改用动态视口高度，规避 iOS 地址栏遮挡底部 ============ */
+@media (max-width: @bp-tablet-landscape-max) {
+    html,
+    body,
+    #app {
+        height: 100dvh;
+    }
+
+    /* 不支持 dvh 的旧内核回退到 100% */
+    @supports not (height: 100dvh) {
+
+        html,
+        body,
+        #app {
+            height: 100%;
+        }
+    }
+}
+
+/* ============ iOS 聚焦自动放大治理：phone / tablet-portrait 输入字号 >= 16px ============ */
+@media (max-width: @bp-tablet-portrait-max) {
+
+    input,
+    textarea,
+    select {
+        font-size: 16px;
+    }
+
+    .t-input__inner,
+    .t-textarea__inner,
+    .t-input__extra,
+    .t-select-input .t-input__inner {
+        font-size: 16px;
+    }
+}
+
+/* ============ 滚动体验：移动容器惯性滚动 + 防穿透 ============ */
+@media (max-width: @bp-tablet-landscape-max) {
+
+    .t-drawer__content,
+    .t-dialog__body,
+    .t-popup__content,
+    .chat_scroll_box,
+    .list-panel__body,
+    .list-panel .submenu {
+        -webkit-overflow-scrolling: touch;
+        overscroll-behavior: contain;
+    }
+}
+
+/* ============ 弹窗 / 抽屉宽度收敛（H4） ============ */
+@media (max-width: @bp-phone-max) {
+
+    /* 手机档：对话框贴近全屏，圆角归零，内容区可滚动，避免超屏与键盘挤压 */
+    .t-dialog {
+        width: calc(100vw - 16px) !important;
+        max-width: calc(100vw - 16px) !important;
+        max-height: calc(100dvh - 32px) !important;
+        border-radius: 0 !important;
+    }
+
+    .t-dialog__body {
+        max-height: calc(100dvh - 140px);
+        overflow-y: auto;
+    }
+
+    /* 手机档：抽屉占满宽度 */
+    .t-drawer {
+        width: 100vw !important;
+        max-width: 100vw !important;
+    }
+
+    /* 弹层菜单避免超出屏幕 */
+    .t-popup__content {
+        max-width: calc(100vw - 24px);
+    }
+}
+
+@media (min-width: @bp-tablet-portrait-min) and (max-width: @bp-tablet-landscape-max) {
+    .t-dialog {
+        width: min(92vw, 760px) !important;
+        max-width: min(92vw, 760px) !important;
+    }
+
+    .t-drawer {
+        max-width: min(85vw, 640px) !important;
+    }
+}
+
+/* ============ 触屏无 hover：让行内操作常显（通用兜底） ============ */
+@media (hover: none) and (max-width: @bp-tablet-landscape-max) {
+    .session-list-row__actions,
+    .session-chat-row .session-list-row__actions,
+    .doc-card__actions,
+    .document-card__actions {
+        opacity: 1 !important;
+        visibility: visible !important;
+        pointer-events: auto !important;
+    }
+}
+
+/* ============ 表格：窄屏横滚 + 收紧单元格留白（H8 / §7） ============ */
+@media (max-width: @bp-phone-max) {
+    .t-table__content {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        overscroll-behavior-x: contain;
+    }
+
+    .t-table th,
+    .t-table td {
+        padding-left: 8px;
+        padding-right: 8px;
+    }
+}
+
+/* ============ phone 横屏：压缩纵向占用（高 375–393 场景） ============ */
+@media (max-width: @bp-tablet-landscape-max) and (max-height: 480px) and (orientation: landscape) {
+    /* 底部导航在横屏隐藏，改由顶栏返回 */
+    .mobile-tabbar {
+        display: none !important;
+    }
+}

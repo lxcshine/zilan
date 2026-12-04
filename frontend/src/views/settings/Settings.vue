@@ -1,8 +1,8 @@
 <template>
   <Teleport to="body">
     <Transition name="modal">
-      <div v-if="visible" class="settings-overlay">
-        <div class="settings-modal">
+      <div v-if="visible" class="settings-overlay" :class="{ 'is-phone': isMobile }">
+        <div class="settings-modal" :class="{ 'is-phone': isMobile }">
           <!-- 关闭按钮 -->
           <button class="close-btn" @click="handleClose" :aria-label="$t('general.close')">
             <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor">
@@ -69,7 +69,40 @@
 
             <!-- 右侧内容区域 -->
             <div class="settings-content">
-              <div class="content-wrapper" :class="{
+              <!-- ===== 手机档一级列表（docs/移动端APP致命缺陷根因分析与优化方案.md §3.5 F5-1）=====
+                   桌面端 isMobile=false，本块不渲染，原 DOM 原样保留。 -->
+              <div v-if="isMobile && !mobileStack" class="settings-mobile-home">
+                <div class="settings-mobile-profile">
+                  <div class="settings-mobile-avatar">{{ avatarInitial }}</div>
+                  <div class="settings-mobile-identity">
+                    <div class="settings-mobile-name">{{ authStore.user?.username || '-' }}</div>
+                    <div class="settings-mobile-sub">{{ authStore.user?.email || authStore.currentTenantName || '' }}</div>
+                  </div>
+                </div>
+
+                <div v-for="group in navGroups" :key="group.key" class="settings-mobile-group">
+                  <div class="settings-mobile-group-title">{{ group.label }}</div>
+                  <button v-for="item in group.items" :key="item.key" type="button" class="settings-mobile-cell"
+                    @click="openMobileSection(item)">
+                    <span v-if="item.emoji" class="cell-icon cell-icon-emoji">{{ item.emoji }}</span>
+                    <t-icon v-else :name="item.icon" class="cell-icon" />
+                    <span class="cell-label">{{ item.label }}</span>
+                    <t-icon name="chevron-right" class="cell-arrow" />
+                  </button>
+                </div>
+              </div>
+
+              <template v-else>
+                <!-- 手机档二级页：固定返回栏（含安全区留白） -->
+                <div v-if="isMobile" class="settings-mobile-header">
+                  <button type="button" class="settings-mobile-back" :aria-label="$t('common.back')"
+                    @click="backToMobileHome">
+                    <t-icon name="chevron-left" size="22px" />
+                  </button>
+                  <span class="settings-mobile-title">{{ currentNavLabel }}</span>
+                </div>
+
+                <div class="content-wrapper" :class="{
                 'content-wrapper--wide': currentSection === 'members',
                 'content-wrapper--full': SYSTEM_ADMIN_SECTIONS.has(currentSection) || isIntegrationSection(currentSection),
               }">
@@ -157,6 +190,11 @@
                     <SystemAuditLog />
                   </div>
 
+                  <!-- 系统管理员可见的用户账号管理 -->
+                  <div v-if="currentSection === 'system-users'" class="section">
+                    <UserManagement />
+                  </div>
+
                   <!-- 用户信息（账户基础信息：ID / 用户名 / 邮箱 / 注册时间）。
                      用户的基本信息不该跟 owner 权限绑定。 -->
                   <div v-if="currentSection === 'userprofile'" class="section">
@@ -183,7 +221,8 @@
                     <McpSettings />
                   </div>
                 </template>
-              </div>
+                </div>
+              </template>
             </div>
           </div>
         </div>
@@ -197,6 +236,8 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useUIStore } from '@/stores/ui'
 import { useAuthStore } from '@/stores/auth'
+import { useBreakpoint } from '@/composables/useBreakpoint'
+import { useBackHandler } from '@/composables/useBackStack'
 import { useI18n } from 'vue-i18n'
 import SystemInfo from './SystemInfo.vue'
 import TenantInfo from './TenantInfo.vue'
@@ -217,6 +258,7 @@ import BackupManagement from '@/views/system/BackupManagement.vue'
 import RuntimeQueues from '@/views/system/RuntimeQueues.vue'
 import PlatformAPIKeys from '@/views/system/PlatformAPIKeys.vue'
 import SystemAuditLog from '@/views/system/SystemAuditLog.vue'
+import UserManagement from '@/views/system/UserManagement.vue'
 import IntegrationSettingsSection from '@/views/integrations/IntegrationSettingsSection.vue'
 import {
   INTEGRATION_PREVIEW_ITEMS,
@@ -238,6 +280,26 @@ const { t } = useI18n()
 const currentSection = ref<string>('general')
 const currentSubSection = ref<string>('')
 const expandedMenus = ref<string[]>([])
+
+// ===== 手机档设置导航栈（docs §3.5 F5-1）=====
+// mobileStack=false：一级列表；true：二级全屏子页。不新增路由，不改变桌面语义。
+const { isMobile } = useBreakpoint()
+const mobileStack = ref(false)
+
+const avatarInitial = computed(() => (authStore.user?.username || '?').slice(0, 1).toUpperCase())
+const currentNavLabel = computed(() => {
+  return navItems.value.find((it) => it.key === currentSection.value)?.label || t('general.settings')
+})
+
+function openMobileSection(item: NavItem) {
+  handleNavClick(item)
+  mobileStack.value = true
+}
+
+function backToMobileHome() {
+  mobileStack.value = false
+  currentSubSection.value = ''
+}
 
 type NavItem = {
   key: string
@@ -342,6 +404,7 @@ const navItems = computed(() => {
     { key: 'runtime-queues', icon: 'queue', label: t('settings.taskQueue') },
     { key: 'platform-api-keys', icon: 'secured', label: t('platformApiKeys.title') },
     { key: 'system-audit-log', icon: 'history', label: t('system.globalSettings.audit.tabLabel') },
+    { key: 'system-users', icon: 'usergroup-add', label: t('system.userManagement.title') },
     { key: 'userprofile', icon: 'user', label: t('userProfile.title') },
     { key: 'tenant', icon: 'user-circle', label: t('settings.tenantInfo') },
     { key: 'members', icon: 'usergroup', label: t('tenantMember.title') },
@@ -404,7 +467,7 @@ const navGroups = computed<NavGroup[]>(() => {
     {
       key: 'system_administration',
       label: t('settings.navGroups.systemAdministration'),
-      items: pickItems(['system-global', 'system-backup', 'runtime-queues', 'platform-api-keys', 'system-audit-log']),
+      items: pickItems(['system-global', 'system-users', 'system-backup', 'runtime-queues', 'platform-api-keys', 'system-audit-log']),
     },
     {
       key: 'platform',
@@ -469,13 +532,28 @@ const visible = computed(() => {
   return route.path === '/platform/settings' || uiStore.showSettingsModal
 })
 
+// 每次关闭设置，手机档回到一级列表
+watch(visible, (isVisible) => {
+  if (!isVisible) mobileStack.value = false
+})
+
+// Android 返回键：二级页 → 一级列表（docs §3.2 返回链）
+useBackHandler(() => {
+  if (!visible.value || !isMobile.value) return false
+  if (mobileStack.value) {
+    backToMobileHome()
+    return true
+  }
+  return false
+})
+
 // 关闭弹窗
 const handleClose = () => {
   uiStore.closeSettings()
   // 如果当前路由是设置页，返回上一页
   if (route.path === '/platform/settings') {
     const sec = route.query.section
-    if (sec === 'system-global' || sec === 'system-backup' || sec === 'runtime-queues' || sec === 'platform-api-keys' || sec === 'system-audit-log') {
+    if (sec === 'system-global' || sec === 'system-backup' || sec === 'runtime-queues' || sec === 'platform-api-keys' || sec === 'system-audit-log' || sec === 'system-users') {
       router.push('/platform/knowledge-bases')
     } else {
       router.back()
@@ -488,6 +566,8 @@ watch(() => uiStore.settingsInitialSection, (section) => {
   if (section && visible.value) {
     const normalizedSection = normalizeSettingsSection(section)
     currentSection.value = normalizedSection
+    // 从命令面板/其它入口指定 section 时，手机档直接进入二级页
+    if (isMobile.value) mobileStack.value = true
     const navItem = (navItems.value as any[]).find((item) => item.key === normalizedSection)
     if (navItem && navItem.children && navItem.children.length > 0) {
       if (!expandedMenus.value.includes(section)) {
@@ -514,6 +594,8 @@ watch(
     if (!isVisible || typeof section !== 'string') return
     currentSection.value = normalizeSettingsSection(section)
     currentSubSection.value = ''
+    // 深链 ?section=xxx 在手机档直接落到二级页，一级列表压入返回栈（docs §8 R4）
+    if (isMobile.value) mobileStack.value = true
   },
   { immediate: true },
 )
@@ -575,6 +657,207 @@ onUnmounted(() => {
   justify-content: center;
   padding: 20px;
   backdrop-filter: blur(4px);
+}
+
+/* ===== 手机档：设置全屏 + 左侧导航转顶部横向 tab（docs/移动端与平板适配方案.md §7）=====
+   Settings 使用自定义 overlay/modal，不走 t-dialog，因此需要单独覆盖。 */
+@media (max-width: 767px) {
+  /* 让出底部 TabBar 的高度：进入设置后「问答/知识库/文档/我的」始终可达。
+     遮罩不再盖住 TabBar，满足「导航永不失联」。 */
+  .settings-overlay {
+    padding: 0;
+    align-items: stretch;
+    bottom: calc(56px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+  }
+
+  .settings-modal {
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    max-height: 100%;
+    border-radius: 0;
+  }
+
+  .settings-container {
+    flex-direction: column;
+  }
+
+  /* 手机档导航改为「一级列表 → 全屏二级页」，侧栏彻底隐藏 */
+  .settings-sidebar {
+    display: none;
+  }
+
+  .settings-content {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .close-btn {
+    top: calc(6px + var(--safe-top, env(safe-area-inset-top, 0px)));
+    right: 6px;
+    z-index: 20;
+  }
+
+  /* ===== 一级列表 ===== */
+  .settings-mobile-home {
+    padding: calc(52px + var(--safe-top, env(safe-area-inset-top, 0px))) 16px
+      calc(24px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+  }
+
+  .settings-mobile-profile {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px;
+    margin-bottom: 16px;
+    border-radius: 14px;
+    background: var(--td-bg-color-secondarycontainer);
+  }
+
+  .settings-mobile-avatar {
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--td-brand-color);
+    color: #fff;
+    font-size: 18px;
+    font-weight: 600;
+  }
+
+  .settings-mobile-identity {
+    min-width: 0;
+  }
+
+  .settings-mobile-name {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--td-text-color-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .settings-mobile-sub {
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--td-text-color-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .settings-mobile-group {
+    margin-bottom: 16px;
+    border-radius: 14px;
+    overflow: hidden;
+    background: var(--td-bg-color-container);
+    border: 1px solid var(--td-component-stroke);
+  }
+
+  .settings-mobile-group-title {
+    padding: 10px 14px 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--td-text-color-placeholder);
+  }
+
+  .settings-mobile-cell {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 52px;
+    padding: 0 14px;
+    border: none;
+    border-top: 1px solid var(--td-component-stroke);
+    background: transparent;
+    color: var(--td-text-color-primary);
+    font-size: 15px;
+    text-align: left;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+
+    &:first-of-type {
+      border-top: none;
+    }
+
+    &:active {
+      background: var(--td-bg-color-secondarycontainer);
+    }
+  }
+
+  .cell-icon {
+    flex-shrink: 0;
+    color: var(--td-text-color-secondary);
+  }
+
+  .cell-icon-emoji {
+    font-size: 16px;
+  }
+
+  .cell-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cell-arrow {
+    flex-shrink: 0;
+    color: var(--td-text-color-placeholder);
+  }
+
+  /* ===== 二级页固定返回栏 ===== */
+  .settings-mobile-header {
+    position: sticky;
+    top: 0;
+    z-index: 12;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 48px;
+    padding: 0 8px;
+    padding-top: var(--safe-top, env(safe-area-inset-top, 0px));
+    box-sizing: content-box;
+    background: var(--td-bg-color-container);
+    border-bottom: 1px solid var(--td-component-stroke);
+  }
+
+  .settings-mobile-back {
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--td-text-color-primary);
+    cursor: pointer;
+
+    &:active {
+      background: var(--td-bg-color-secondarycontainer);
+    }
+  }
+
+  .settings-mobile-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--td-text-color-primary);
+  }
 }
 
 /* 弹窗容器 */

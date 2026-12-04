@@ -32,6 +32,7 @@ type Config struct {
 	StreamManager   *StreamManagerConfig   `yaml:"stream_manager"   json:"stream_manager"`
 	ExtractManager  *ExtractManagerConfig  `yaml:"extract"          json:"extract"`
 	WebSearch       *WebSearchConfig       `yaml:"web_search"       json:"web_search"`
+	WebReader       *WebReaderConfig       `yaml:"web_reader"       json:"web_reader"`
 	PromptTemplates *PromptTemplatesConfig `yaml:"prompt_templates" json:"prompt_templates"`
 	IM              *IMConfig              `yaml:"im"               json:"im"`
 	Agent           *AgentConfig           `yaml:"agent"            json:"agent"`
@@ -1739,4 +1740,13 @@ func loadPromptTemplates(configDir string) (*PromptTemplatesConfig, error) {
 // WebSearchConfig represents the web search configuration
 type WebSearchConfig struct {
 	Timeout int `yaml:"timeout" json:"timeout"` // 超时时间（秒）
+}
+
+// WebReaderConfig 网页阅读（网页摘要）管线配置。
+// ScraperURL 指向 Scrapling 抓取微服务（scraper/）；为空时走 Go 本地抓取兜底。
+// 环境变量 SCRAPER_SERVICE_URL / SCRAPER_SERVICE_TOKEN 优先于本配置。
+type WebReaderConfig struct {
+	ScraperURL   string `yaml:"scraper_url"   json:"scraper_url"`   // 抓取服务地址，如 http://scraper:8000
+	ScraperToken string `yaml:"scraper_token" json:"scraper_token"` // 抓取服务鉴权 token（X-Scraper-Token）
+	Timeout      int    `yaml:"timeout"       json:"timeout"`       // 单次抓取+抽取总超时（秒）
 }

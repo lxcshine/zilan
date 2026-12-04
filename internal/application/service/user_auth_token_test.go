@@ -87,6 +87,14 @@ func (s *stubUserRepoForAuth) SearchUsers(context.Context, string, int) ([]*type
 	return nil, nil
 }
 
+func (s *stubUserRepoForAuth) ListAllUsers(context.Context, string, int, int) ([]*types.User, int64, int64, error) {
+	return nil, 0, 0, nil
+}
+
+func (s *stubUserRepoForAuth) UpdateUserFileCapabilities(context.Context, string, bool, bool) error {
+	return nil
+}
+
 func newAuthTestUserService(tokenRepo *stubAuthTokenRepo) *userService {
 	return &userService{
 		userRepo: &stubUserRepoForAuth{

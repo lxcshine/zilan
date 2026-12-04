@@ -24,6 +24,7 @@ const (
 	WebSearchProviderTypeSearxng    WebSearchProviderType = "searxng"
 	WebSearchProviderTypeKeenable   WebSearchProviderType = "keenable"
 	WebSearchProviderTypeZhipu      WebSearchProviderType = "zhipu"
+	WebSearchProviderTypeQnaigc     WebSearchProviderType = "qnaigc"
 )
 
 // WebSearchProviderEntity represents a configured web search provider instance for a workspace.
@@ -274,6 +275,14 @@ func GetWebSearchProviderTypes() []WebSearchProviderTypeInfo {
 					},
 				},
 			},
+		},
+		{
+			ID:             "qnaigc",
+			Name:           "Qiniu AI",
+			RequiresAPIKey: true,
+			SupportsProxy:  true,
+			Description:    "Qiniu AI (qnaigc) web search API (requires Qiniu AI API key)",
+			DocsURL:        "https://developer.qiniu.com/aitokenapi/13192/web-search-api",
 		},
 	}
 }

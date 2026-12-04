@@ -121,8 +121,16 @@ const (
 	// another user's local password. Details identify the target and record
 	// session revocation, but never contain the old or new password.
 	AuditActionSystemUserPasswordReset AuditAction = "system.user_password_reset"
-	AuditActionSystemAPIKeyCreated     AuditAction = "system.api_key_created"
-	AuditActionSystemAPIKeyRevoked     AuditAction = "system.api_key_revoked"
+	// AuditActionSystemUserDeleted fires when a SystemAdmin soft-deletes a
+	// normal user account. Details carry {target_email, target_username,
+	// sessions_revoked}; never any credential material.
+	AuditActionSystemUserDeleted AuditAction = "system.user_deleted"
+	// AuditActionSystemUserCapabilitiesChanged fires when a SystemAdmin
+	// toggles a normal user's file upload/delete capability. Details carry
+	// {target_email, can_upload, can_delete}.
+	AuditActionSystemUserCapabilitiesChanged AuditAction = "system.user_capabilities_changed"
+	AuditActionSystemAPIKeyCreated           AuditAction = "system.api_key_created"
+	AuditActionSystemAPIKeyRevoked           AuditAction = "system.api_key_revoked"
 
 	// Runtime queue mutations are privileged SystemAdmin actions. Retrying an
 	// archived task can repeat its original side effects; deleting one removes

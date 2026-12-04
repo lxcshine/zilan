@@ -146,6 +146,33 @@ type rbacGuards struct {
 	// helpers below; anything not declared is denied by the gate. See
 	// middleware.APIKeyRouteAuthorizer.
 	apiKeyAuthorizer *middleware.APIKeyRouteAuthorizer
+
+	// userSvc 用于 per-user 文件能力守卫（管理员可限制普通用户上传/删除）。
+	// 为 nil 时守卫直接放行，保证未注入场景下行为与改动前一致。
+	userSvc interfaces.UserService
+}
+
+// FileUploadAllowed 限制普通用户上传文件（系统管理员与 API Key 不受限）。
+func (g *rbacGuards) FileUploadAllowed() gin.HandlerFunc {
+	return middleware.RequireFileCapability("upload", g.userFileCapabilityLookup())
+}
+
+// FileDeleteAllowed 限制普通用户删除文件（系统管理员与 API Key 不受限）。
+func (g *rbacGuards) FileDeleteAllowed() gin.HandlerFunc {
+	return middleware.RequireFileCapability("delete", g.userFileCapabilityLookup())
+}
+
+func (g *rbacGuards) userFileCapabilityLookup() middleware.UserFileCapabilityLookup {
+	if g.userSvc == nil {
+		return nil
+	}
+	return func(c *gin.Context, userID string) (bool, bool, error) {
+		u, err := g.userSvc.GetUserByID(c.Request.Context(), userID)
+		if err != nil || u == nil {
+			return true, true, err
+		}
+		return u.CanUpload, u.CanDelete, nil
+	}
 }
 
 // newRBACGuards wires the guards from the live configuration and the
@@ -162,8 +189,9 @@ func newRBACGuards(
 	chunkService interfaces.ChunkService,
 	kbShareService interfaces.KBShareService,
 	agentShareService interfaces.AgentShareService,
+	userSvc interfaces.UserService,
 ) *rbacGuards {
-	g := &rbacGuards{cfg: cfg, apiKeyAuthorizer: middleware.NewAPIKeyRouteAuthorizer()}
+	g := &rbacGuards{cfg: cfg, apiKeyAuthorizer: middleware.NewAPIKeyRouteAuthorizer(), userSvc: userSvc}
 	if kbHandler != nil {
 		g.kbCreator = kbHandler.KBCreatorLookup
 		g.kbCreatorFromKbIDParam = kbHandler.KBCreatorLookupFromKbIDParam

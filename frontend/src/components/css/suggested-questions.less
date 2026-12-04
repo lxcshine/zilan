@@ -93,6 +93,36 @@
     animation: sq-refresh-rotate 0.8s linear infinite;
 }
 
+/* 「小眼睛」开关：与「换一批」同款尺寸，用于用户自主隐藏/显示推荐问题 */
+.suggested-questions-eye {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--td-text-color-placeholder);
+    cursor: pointer;
+    transition: color 0.2s @suggested-ease, background 0.2s @suggested-ease;
+
+    :deep(.t-icon) {
+        font-size: 13px;
+    }
+
+    &:hover {
+        color: var(--td-brand-color);
+        background: var(--td-bg-color-secondarycontainer);
+    }
+
+    &:active {
+        background: var(--td-bg-color-secondarycontainer);
+    }
+}
+
 @keyframes sq-refresh-rotate {
     from {
         transform: rotate(0deg);

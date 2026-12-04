@@ -1,4 +1,4 @@
-package handler
+﻿package handler
 
 import (
 	"context"
@@ -1625,6 +1625,210 @@ func (h *SystemHandler) ResetUserPassword(c *gin.Context) {
 		"sessions_revoked": true,
 	})
 	c.JSON(http.StatusOK, gin.H{"message": "Password reset successfully"})
+}
+
+// ============================================================================
+// 用户管理（仅系统管理员）
+// ============================================================================
+
+// adminUserView 是「用户管理」列表返回给前端的用户视图。
+// 刻意不含 password_hash 等敏感字段，只暴露管理所需的元信息。
+type adminUserView struct {
+	ID            string    `json:"id"`
+	Username      string    `json:"username"`
+	Email         string    `json:"email"`
+	Phone         string    `json:"phone,omitempty"`
+	TenantID      uint64    `json:"tenant_id"`
+	IsActive      bool      `json:"is_active"`
+	IsSystemAdmin bool      `json:"is_system_admin"`
+	CanUpload     bool      `json:"can_upload"`
+	CanDelete     bool      `json:"can_delete"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// ListUsers godoc
+// @Summary      List all user accounts
+// @Description  Paginated list of all accounts with total counts (SystemAdmin only).
+// @Tags         System Admin
+// @Produce      json
+// @Param        keyword    query  string  false  "Filter by username or email"
+// @Param        page       query  int     false  "Page number (1-based)"
+// @Param        page_size  query  int     false  "Page size (max 200)"
+// @Success      200  {object}  map[string]interface{}
+// @Failure      403  {object}  map[string]interface{}  "Forbidden: not a system admin"
+// @Router       /system/admin/users [get]
+func (h *SystemHandler) ListUsers(c *gin.Context) {
+	ctx := logger.CloneContext(c.Request.Context())
+
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	if page < 1 {
+		page = 1
+	}
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	if pageSize < 1 || pageSize > 200 {
+		pageSize = 20
+	}
+	keyword := strings.TrimSpace(c.Query("keyword"))
+
+	users, total, normalTotal, err := h.userSvc.ListAllUsersForAdmin(ctx, keyword, (page-1)*pageSize, pageSize)
+	if err != nil {
+		logger.Errorf(ctx, "Failed to list users: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list users"})
+		return
+	}
+
+	items := make([]adminUserView, 0, len(users))
+	for _, u := range users {
+		items = append(items, adminUserView{
+			ID:            u.ID,
+			Username:      u.Username,
+			Email:         u.Email,
+			Phone:         u.Phone,
+			TenantID:      u.TenantID,
+			IsActive:      u.IsActive,
+			IsSystemAdmin: u.IsSystemAdmin,
+			CanUpload:     u.CanUpload,
+			CanDelete:     u.CanDelete,
+			CreatedAt:     u.CreatedAt,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data": gin.H{
+			"items":        items,
+			"total":        total,
+			"normal_total": normalTotal,
+			"admin_total":  total - normalTotal,
+			"page":         page,
+			"page_size":    pageSize,
+		},
+	})
+}
+
+// DeleteUser godoc
+// @Summary      Delete a normal user account
+// @Description  Soft-delete a normal user and revoke their sessions (SystemAdmin only).
+// @Description  Cannot delete yourself or any system administrator.
+// @Tags         System Admin
+// @Produce      json
+// @Param        id   path  string  true  "Target user ID"
+// @Success      200  {object}  map[string]interface{}
+// @Failure      400  {object}  map[string]interface{}  "Self delete or admin target"
+// @Failure      403  {object}  map[string]interface{}  "Forbidden: not a system admin"
+// @Failure      404  {object}  map[string]interface{}  "User not found"
+// @Router       /system/admin/users/{id} [delete]
+func (h *SystemHandler) DeleteUser(c *gin.Context) {
+	ctx := logger.CloneContext(c.Request.Context())
+	targetID := strings.TrimSpace(c.Param("id"))
+	if targetID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Missing user id"})
+		return
+	}
+	callerID, _ := types.UserIDFromContext(ctx)
+
+	// 先取一次目标用于审计与错误分类；服务层还会再校验一遍（防绕过）。
+	target, err := h.userSvc.GetUserByID(ctx, targetID)
+	if err != nil || target == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
+		return
+	}
+
+	if err := h.userSvc.DeleteUserByAdmin(ctx, targetID, callerID); err != nil {
+		switch {
+		case errors.Is(err, repository.ErrCannotDeleteSelf):
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Cannot delete your own account"})
+		case errors.Is(err, repository.ErrCannotManageAdmin):
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Cannot delete a system administrator"})
+		default:
+			logger.Errorf(ctx, "Failed to delete user %s: %v", targetID, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to delete user"})
+		}
+		return
+	}
+
+	logger.Infof(ctx, "User deleted by system administrator: %s", targetID)
+	h.emitAdminAudit(ctx, types.AuditActionSystemUserDeleted, target, map[string]any{
+		"target_email":     target.Email,
+		"target_username":  target.Username,
+		"sessions_revoked": true,
+	})
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "User deleted"})
+}
+
+// updateUserCapabilitiesRequest 用指针区分「未传」与「显式 false」。
+type updateUserCapabilitiesRequest struct {
+	CanUpload *bool `json:"can_upload"`
+	CanDelete *bool `json:"can_delete"`
+}
+
+// UpdateUserCapabilities godoc
+// @Summary      Toggle a normal user's file capabilities
+// @Description  Allow/deny file upload and delete for a normal user (SystemAdmin only).
+// @Description  System administrators are always exempt and cannot be restricted.
+// @Tags         System Admin
+// @Accept       json
+// @Produce      json
+// @Param        id       path  string                        true  "Target user ID"
+// @Param        request  body  updateUserCapabilitiesRequest true  "Capability flags"
+// @Success      200  {object}  map[string]interface{}
+// @Failure      400  {object}  map[string]interface{}  "Admin target or invalid body"
+// @Failure      403  {object}  map[string]interface{}  "Forbidden: not a system admin"
+// @Failure      404  {object}  map[string]interface{}  "User not found"
+// @Router       /system/admin/users/{id}/capabilities [patch]
+func (h *SystemHandler) UpdateUserCapabilities(c *gin.Context) {
+	ctx := logger.CloneContext(c.Request.Context())
+	targetID := strings.TrimSpace(c.Param("id"))
+	if targetID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Missing user id"})
+		return
+	}
+
+	var req updateUserCapabilitiesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		return
+	}
+
+	target, err := h.userSvc.GetUserByID(ctx, targetID)
+	if err != nil || target == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
+		return
+	}
+
+	// PATCH 语义：未传的字段保持原值。
+	canUpload, canDelete := target.CanUpload, target.CanDelete
+	if req.CanUpload != nil {
+		canUpload = *req.CanUpload
+	}
+	if req.CanDelete != nil {
+		canDelete = *req.CanDelete
+	}
+
+	updated, err := h.userSvc.SetUserFileCapabilities(ctx, targetID, canUpload, canDelete)
+	if err != nil {
+		if errors.Is(err, repository.ErrCannotManageAdmin) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Cannot restrict a system administrator"})
+			return
+		}
+		logger.Errorf(ctx, "Failed to update capabilities for %s: %v", targetID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update capabilities"})
+		return
+	}
+
+	h.emitAdminAudit(ctx, types.AuditActionSystemUserCapabilitiesChanged, updated, map[string]any{
+		"target_email": updated.Email,
+		"can_upload":   canUpload,
+		"can_delete":   canDelete,
+	})
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data": gin.H{
+			"id":         updated.ID,
+			"can_upload": updated.CanUpload,
+			"can_delete": updated.CanDelete,
+		},
+	})
 }
 
 // ============================================================================

@@ -1475,6 +1475,12 @@ const showUploadResultMessages = (
   }
 };
 
+// 后端对重复文件的语义：不新建记录，而是把已有文档的 created_at 顶到当前时间，
+// 然后返回 HTTP 409 + code=duplicate_file（见 knowledge_create.go 的 exists 分支）。
+// 也就是说「重复」时文档其实就在知识库里，绝不能当成上传失败而不刷新列表。
+const isDuplicateUploadResult = (payload: any) =>
+  payload?.code === 'duplicate_file' || payload?.error?.code === 'duplicate_file';
+
 const executeUploadBatch = async (
   files: File[],
   options: { processConfig?: KnowledgeProcessOverrides; tagIds?: string[] } = {},
@@ -1489,6 +1495,7 @@ const executeUploadBatch = async (
     : undefined;
   let successCount = 0;
   let failCount = 0;
+  let duplicateCount = 0;
   const totalCount = files.length;
   const hasFolderPaths = files.some((file) => {
     const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath;
@@ -1526,6 +1533,8 @@ const executeUploadBatch = async (
       const isSuccess = responseData?.success || responseData?.code === 200 || responseData?.status === 'success' || (!responseData?.error && responseData);
       if (isSuccess) {
         successCount++;
+      } else if (isDuplicateUploadResult(responseData)) {
+        duplicateCount++;
       } else {
         failCount++;
         if (totalCount === 1) {
@@ -1535,33 +1544,41 @@ const executeUploadBatch = async (
           } else if (responseData?.message) {
             errorMessage = responseData.message;
           }
-          if (responseData?.code === 'duplicate_file' || responseData?.error?.code === 'duplicate_file') {
-            errorMessage = t('knowledgeBase.fileExists');
-          }
           MessagePlugin.error(errorMessage);
         }
       }
     } catch (error: any) {
-      failCount++;
-      if (totalCount === 1) {
-        let errorMessage = error?.error?.message || error?.message || t('knowledgeBase.uploadFailed');
-        if (error?.code === 'duplicate_file') {
-          errorMessage = t('knowledgeBase.fileExists');
+      if (isDuplicateUploadResult(error)) {
+        duplicateCount++;
+      } else {
+        failCount++;
+        if (totalCount === 1) {
+          const errorMessage = error?.error?.message || error?.message || t('knowledgeBase.uploadFailed');
+          MessagePlugin.error(errorMessage);
         }
-        MessagePlugin.error(errorMessage);
       }
     }
   }
 
   uploadProgress.visible = false;
 
-  if (successCount > 0) {
-    window.dispatchEvent(new CustomEvent('knowledgeFileUploaded', {
-      detail: { kbId: targetKbId },
-    }));
+  // 无条件刷新列表（不再只在 successCount>0 时刷新）。原因：
+  // 1) 重复文件返回 409，但文档已在库中且刚被置顶；
+  // 2) 后端在「记录已落库」之后的步骤（打标签等）失败时也会返回错误。
+  // 旧逻辑在这两种情况下都不刷新，用户看到进度 100% 却没有新文档 —— 即「吞文档」。
+  window.dispatchEvent(new CustomEvent('knowledgeFileUploaded', {
+    detail: { kbId: targetKbId },
+  }));
+
+  if (duplicateCount > 0) {
+    MessagePlugin.info(t('knowledgeBase.fileAlreadyExistsRefreshed', { count: duplicateCount }));
   }
 
-  showUploadResultMessages(successCount, failCount, totalCount, hasFolderPaths ? 'folder' : 'document');
+  // 重复项已单独提示，这里只汇总真正的新增/失败，避免出现「成功上传 0 个」这类文案
+  const reportedCount = successCount + failCount;
+  if (reportedCount > 0) {
+    showUploadResultMessages(successCount, failCount, reportedCount, hasFolderPaths ? 'folder' : 'document');
+  }
   return { successCount, failCount };
 };
 
@@ -3543,43 +3560,20 @@ async function createNewSession(value: string): Promise<void> {
   margin: 0 16px 0 4px;
 }
 
-@media (max-width: 1250px) and (min-width: 1045px) {
+/* KB 详情内嵌输入区（docs/移动端与平板适配方案.md §5.2 / H2）
+   原写法按 1045/750/600 三个断点用 translateX 补偿三栏偏移，并写死
+   654/500/340/300px 的 !important 宽度——手机 375px 下必然溢出。
+   列表栏在 <1280 已转为抽屉、画布占满，偏移补偿不再需要。
+   恢复默认的水平居中（translateX(-50%)），宽度交给流式 100%。 */
+@media (max-width: 1279px) {
   .answers-input {
-    transform: translateX(-329px);
+    transform: translateX(-50%);
+    left: 50%;
+    width: 100%;
   }
 
   :deep(.t-textarea__inner) {
-    width: 654px !important;
-  }
-}
-
-@media (max-width: 1045px) {
-  .answers-input {
-    transform: translateX(-250px);
-  }
-
-  :deep(.t-textarea__inner) {
-    width: 500px !important;
-  }
-}
-
-@media (max-width: 750px) {
-  .answers-input {
-    transform: translateX(-182px);
-  }
-
-  :deep(.t-textarea__inner) {
-    width: 340px !important;
-  }
-}
-
-@media (max-width: 600px) {
-  .answers-input {
-    transform: translateX(-164px);
-  }
-
-  :deep(.t-textarea__inner) {
-    width: 300px !important;
+    width: 100% !important;
   }
 }
 

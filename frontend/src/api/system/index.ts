@@ -1,4 +1,4 @@
-import { get, post, put, del } from '@/utils/request'
+import { get, post, put, patch, del } from '@/utils/request'
 import type { CreatedTenantAPIKey, TenantAPIKey, TenantAPIKeyCapability } from '@/api/tenant'
 
 export interface CreatePlatformAPIKeyPayload {
@@ -357,6 +357,67 @@ export interface ResetUserPasswordRequest {
 export async function resetUserPassword(req: ResetUserPasswordRequest): Promise<{ message: string }> {
   const response = await post('/api/v1/system/admin/users/reset-password', req)
   return response as unknown as { message: string }
+}
+
+// ---- 用户管理（仅系统管理员） ----
+
+/** 后端 handler.adminUserView 的镜像，不含任何密码字段。 */
+export interface ManagedUser {
+  id: string
+  username: string
+  email: string
+  phone?: string
+  tenant_id: number
+  is_active: boolean
+  is_system_admin: boolean
+  can_upload: boolean
+  can_delete: boolean
+  created_at: string
+}
+
+export interface ListManagedUsersData {
+  items: ManagedUser[]
+  total: number
+  normal_total: number
+  admin_total: number
+  page: number
+  page_size: number
+}
+
+export async function listManagedUsers(params?: {
+  keyword?: string
+  page?: number
+  page_size?: number
+}): Promise<{ success: boolean; data: ListManagedUsersData }> {
+  const qs = new URLSearchParams()
+  if (params?.keyword) qs.set('keyword', params.keyword)
+  if (params?.page != null) qs.set('page', String(params.page))
+  if (params?.page_size != null) qs.set('page_size', String(params.page_size))
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return await get(`/api/v1/system/admin/users${suffix}`) as unknown as {
+    success: boolean
+    data: ListManagedUsersData
+  }
+}
+
+export async function deleteManagedUser(userId: string): Promise<{ success: boolean }> {
+  return await del(`/api/v1/system/admin/users/${encodeURIComponent(userId)}`) as unknown as {
+    success: boolean
+  }
+}
+
+/** PATCH 语义：只传需要改动的开关，未传的保持原值。 */
+export async function updateManagedUserCapabilities(
+  userId: string,
+  payload: { can_upload?: boolean; can_delete?: boolean },
+): Promise<{ success: boolean; data: { id: string; can_upload: boolean; can_delete: boolean } }> {
+  return await patch(
+    `/api/v1/system/admin/users/${encodeURIComponent(userId)}/capabilities`,
+    payload,
+  ) as unknown as {
+    success: boolean
+    data: { id: string; can_upload: boolean; can_delete: boolean }
+  }
 }
 
 // ---- System Settings (P1) ----

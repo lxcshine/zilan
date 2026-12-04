@@ -101,6 +101,11 @@ type User struct {
 	CanAccessAllTenants bool `json:"can_access_all_tenants" gorm:"default:false"`
 	// Whether the user is a system administrator (independent of workspace roles)
 	IsSystemAdmin bool `json:"is_system_admin" gorm:"default:false;index"`
+	// 普通用户的文件操作能力开关，由系统管理员在「用户管理」中控制。
+	// 默认 true：存量用户与新注册用户行为不变，只有被显式关闭才受限。
+	// 系统管理员不受这两列约束（守卫对 is_system_admin 直接放行）。
+	CanUpload bool `json:"can_upload" gorm:"default:true;not null"`
+	CanDelete bool `json:"can_delete" gorm:"default:true;not null"`
 	// Per-user UI/feature preferences.
 	// Stored as JSON (jsonb on Postgres, TEXT on SQLite) via the
 	// driver.Valuer / sql.Scanner methods on UserPreferences.

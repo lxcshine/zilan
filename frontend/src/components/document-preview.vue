@@ -11,6 +11,7 @@ import markedKatex from 'marked-katex-extension';
 import 'katex/dist/katex.min.css';
 import { useI18n } from 'vue-i18n';
 import { sanitizeHTML, safeMarkdownToHTML } from '@/utils/security';
+import { getCachedPreviewBlob, loadPreviewCached, clearPreviewCache } from '@/utils/previewCache';
 
 
 const VueOfficePptx = defineAsyncComponent(() => import('@vue-office/pptx'));
@@ -50,6 +51,8 @@ const docxContainer = ref<HTMLElement | null>(null);
 const imageNaturalWidth = ref(0);
 const imageNaturalHeight = ref(0);
 let loadedForId = '';
+// 当前实例正在加载的来源标识，用于避免同一来源被并发触发多次渲染
+let loadingKey = '';
 
 const isFullscreen = ref(false);
 
@@ -269,13 +272,7 @@ function getPreviewSourceKey(): string {
   return '';
 }
 
-async function fetchPreviewBlob(): Promise<Blob> {
-  const onProgress = (e: any) => {
-    if (e?.loaded > 0) loadBytes.value = e.loaded;
-    if (e?.total > 0) {
-      loadPercent.value = Math.min(100, Math.round((e.loaded / e.total) * 100));
-    }
-  };
+async function fetchPreviewBlob(onProgress?: (e: any) => void): Promise<Blob> {
   if (props.knowledgeId) {
     return previewKnowledgeFile(props.knowledgeId, onProgress);
   }
@@ -285,11 +282,53 @@ async function fetchPreviewBlob(): Promise<Blob> {
   throw new Error('Missing preview source');
 }
 
-async function loadPreview() {
+/** 按预览类型渲染已就绪的 Blob（下载完成后或直接命中缓存时复用）。 */
+async function renderPreviewBlob(blob: Blob, ft: string) {
+  loading.value = false;
+  await nextTick();
+
+  switch (previewType.value) {
+    case 'pdf': {
+      blobUrl.value = URL.createObjectURL(blob);
+      break;
+    }
+    case 'image': {
+      blobUrl.value = URL.createObjectURL(blob);
+      break;
+    }
+    case 'docx': {
+      await renderDocx(blob);
+      break;
+    }
+    case 'excel': {
+      await renderExcel(blob, ft);
+      break;
+    }
+    case 'text': {
+      await renderText(blob, ft);
+      break;
+    }
+    case 'markdown': {
+      await renderMarkdown(blob);
+      break;
+    }
+    case 'pptx': {
+      pptxData.value = await blob.arrayBuffer();
+      break;
+    }
+    case 'audio': {
+      blobUrl.value = URL.createObjectURL(blob);
+      break;
+    }
+  }
+}
+
+async function loadPreview(forceReload = false) {
   const sourceKey = getPreviewSourceKey();
   const ft = props.fileType;
   if (!sourceKey || !ft) return;
-  if (loadedForId === sourceKey) return;
+  // 同一实例正在加载同一来源时忽略重复触发；loadedForId 命中则无需重新渲染
+  if (!forceReload && (loadedForId === sourceKey || loadingKey === sourceKey)) return;
 
   cleanup();
   loading.value = true;
@@ -303,53 +342,48 @@ async function loadPreview() {
     return;
   }
 
-  try {
-    const rawBlob = await fetchPreviewBlob();
-    const blob = ensureBlobType(rawBlob, ft);
-    loadedForId = sourceKey;
+  // 重试时强制丢弃旧缓存，重新下载
+  if (forceReload) clearPreviewCache(sourceKey);
+  loadingKey = sourceKey;
 
-    loading.value = false;
-    await nextTick();
-
-    switch (previewType.value) {
-      case 'pdf': {
-        blobUrl.value = URL.createObjectURL(blob);
-        break;
-      }
-      case 'image': {
-        blobUrl.value = URL.createObjectURL(blob);
-        break;
-      }
-      case 'docx': {
-        await renderDocx(blob);
-        break;
-      }
-      case 'excel': {
-        await renderExcel(blob, ft);
-        break;
-      }
-      case 'text': {
-        await renderText(blob, ft);
-        break;
-      }
-      case 'markdown': {
-        await renderMarkdown(blob);
-        break;
-      }
-      case 'pptx': {
-        pptxData.value = await blob.arrayBuffer();
-        break;
-      }
-      case 'audio': {
-        blobUrl.value = URL.createObjectURL(blob);
-        break;
-      }
+  // 命中缓存（同一文档再次预览/切换视图后返回）直接渲染，不再重复下载
+  const cached = getCachedPreviewBlob(sourceKey);
+  if (cached) {
+    try {
+      await renderPreviewBlob(ensureBlobType(cached, ft), ft);
+      loadedForId = sourceKey;
+    } catch (err: any) {
+      console.error('Document preview failed:', err);
+      error.value = err?.message || t('preview.loadFailed');
+    } finally {
+      loading.value = false;
+      loadingKey = '';
     }
+    return;
+  }
+
+  const reportProgress = (e: any) => {
+    if (e?.loaded > 0) loadBytes.value = e.loaded;
+    if (e?.total > 0) {
+      loadPercent.value = Math.min(100, Math.round((e.loaded / e.total) * 100));
+    }
+  };
+
+  try {
+    const rawBlob = await loadPreviewCached(
+      sourceKey,
+      (onProgress) => fetchPreviewBlob(onProgress),
+      reportProgress,
+    );
+    const blob = ensureBlobType(rawBlob, ft);
+    await renderPreviewBlob(blob, ft);
+    loadedForId = sourceKey;
   } catch (err: any) {
     console.error('Document preview failed:', err);
     error.value = err?.message || t('preview.loadFailed');
   } finally {
     loading.value = false;
+    loadingKey = '';
   }
 }
 
@@ -416,7 +450,7 @@ onUnmounted(() => {
     <div v-else-if="error" class="preview-error">
       <t-icon name="error-circle" size="48px" />
       <p>{{ error }}</p>
-      <t-button theme="primary" size="small" @click="loadedForId = ''; loadPreview()">
+      <t-button theme="primary" size="small" @click="loadPreview(true)">
         {{ $t('preview.retry') }}
       </t-button>
     </div>

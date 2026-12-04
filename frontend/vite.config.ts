@@ -67,10 +67,25 @@ function resolveVueOfficePptxEntry(): string {
   }
 }
 
+// 断点变量在所有 less 中直接可用（docs/移动端与平板适配方案.md §2.2）。
+// 用函数形式注入，避免 breakpoints.less 自引用；路径统一正斜杠以兼容 Less。
+const BREAKPOINTS_FILE = resolve(__dirname, 'src/assets/theme/breakpoints.less').replace(/\\/g, '/')
+
 export default defineConfig({
   define: {
     __FRONTEND_VERSION__: JSON.stringify(FRONTEND_VERSION),
     __FRONTEND_COMMIT__: JSON.stringify(FRONTEND_COMMIT),
+  },
+  css: {
+    preprocessorOptions: {
+      less: {
+        additionalData: (content: string, filePath: string) => {
+          const normalized = filePath.replace(/\\/g, '/')
+          if (normalized.endsWith('assets/theme/breakpoints.less')) return content
+          return `@import (reference) "${BREAKPOINTS_FILE}";\n${content}`
+        },
+      },
+    },
   },
   build: {
     modulePreload: {

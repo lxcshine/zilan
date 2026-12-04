@@ -283,6 +283,20 @@ function openSource(asset: ImageAsset) {
   columns: 5 200px;
 }
 
+/* 手机 / 平板竖屏：固定较小列宽，避免单列大图与过密列数（docs §6.2） */
+@media (max-width: @bp-phone-max) {
+  .gallery-grid {
+    columns: 2 140px;
+    column-gap: 8px;
+  }
+}
+
+@media (min-width: @bp-tablet-portrait-min) and (max-width: @bp-tablet-portrait-max) {
+  .gallery-grid {
+    columns: 3 180px;
+  }
+}
+
 .gallery-cell {
   break-inside: avoid;
   margin-bottom: 12px;

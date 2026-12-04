@@ -42,9 +42,13 @@ import {
 } from '@/utils/agent-readiness';
 import { formatLocalizedList } from '@/utils/format-list';
 import type { MentionItem, MentionItemType, MentionRequestItem } from '@/types/mention';
+import { useBreakpoint } from '@/composables/useBreakpoint';
+import { useBackHandler } from '@/composables/useBackStack';
 
 const route = useRoute();
 const router = useRouter();
+// 手机档：模型选择器改为底部 Bottom Sheet（docs §3.3）
+const { isMobile } = useBreakpoint();
 const settingsStore = useSettingsStore();
 const uiStore = useUIStore();
 const orgStore = useOrganizationStore();
@@ -1037,6 +1041,11 @@ const modelDisplayName = (model: ModelConfig) => {
 };
 
 const updateModelDropdownPosition = () => {
+  // 手机档：改为底部 Bottom Sheet，由 CSS 接管定位，不参与锚点计算
+  if (isMobile.value) {
+    modelDropdownStyle.value = {};
+    return;
+  }
   const anchor = modelButtonRef.value;
   if (!anchor) {
     modelDropdownStyle.value = {
@@ -1700,6 +1709,8 @@ const toggleModelSelector = () => {
     if (!availableModels.value.length) {
       loadChatModels();
     }
+    // 手机档由 CSS Bottom Sheet 定位，无需锚点计算
+    if (isMobile.value) return;
     // 多次更新位置确保准确
     nextTick(() => {
       updateModelDropdownPosition();
@@ -1716,6 +1727,23 @@ const toggleModelSelector = () => {
 const closeModelSelector = () => {
   showModelSelector.value = false;
 };
+
+// Android 返回键 / 边缘手势：优先关闭输入区的弹层，而不是离开页面（docs §3.2）
+useBackHandler(() => {
+  if (showModelSelector.value) {
+    closeModelSelector();
+    return true;
+  }
+  if (showMention.value) {
+    showMention.value = false;
+    return true;
+  }
+  if (showAgentModeSelector.value) {
+    showAgentModeSelector.value = false;
+    return true;
+  }
+  return false;
+});
 
 // 关闭 Agent 模式选择器（点击外部）
 const closeAgentModeSelector = () => {
@@ -2653,7 +2681,8 @@ defineExpose({
           <t-tooltip :content="isModelLockedByAgent ? $t('input.modelLockedByAgent') : ''"
             :disabled="!isModelLockedByAgent">
             <div class="model-display" :class="{ 'agent-controlled': isModelLockedByAgent }">
-              <div ref="modelButtonRef" class="model-selector-trigger" @click.stop="toggleModelSelector">
+              <div ref="modelButtonRef" class="model-selector-trigger" :title="selectedModelDisplayName"
+                @click.stop="toggleModelSelector">
                 <span class="model-selector-name">
                   {{ selectedModelDisplayName }}
                 </span>
@@ -2667,8 +2696,10 @@ defineExpose({
         </div>
 
         <Teleport to="body">
-          <div v-if="showModelSelector" class="model-selector-overlay" @click="closeModelSelector">
-            <div class="model-selector-dropdown" :style="modelDropdownStyle" @click.stop>
+          <div v-if="showModelSelector" class="model-selector-overlay" :class="{ 'is-mobile': isMobile }"
+            @click="closeModelSelector">
+            <div class="model-selector-dropdown" :class="{ 'is-mobile': isMobile }"
+              :style="isMobile ? undefined : modelDropdownStyle" @click.stop>
               <div class="model-selector-header">
                 <span>{{ $t('conversationSettings.models.chatGroupLabel') }}</span>
                 <button class="model-selector-add" type="button" @click="handleModelChange('__add_model__')">
@@ -2747,6 +2778,17 @@ const getImgSrc = (url: string) => {
   width: 100%;
   display: flex;
   justify-content: center;
+
+  /* 手机档：底部需同时让出底部 TabBar、虚拟键盘与手势条（docs §5.2 / H5）。
+     主聊天页与新对话页已各自用 position:static 覆盖本组件默认定位，
+     因此本规则实际只作用于 KB 详情页等仍走 absolute 的场景。 */
+  @media (max-width: 767px) {
+    &:not(.is-embedded) {
+      bottom: calc(56px + 8px + var(--kb-height, 0px) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+      padding: 0 12px;
+      box-sizing: border-box;
+    }
+  }
 
   &.is-embedded {
     position: relative;
@@ -3767,6 +3809,118 @@ const getImgSrc = (url: string) => {
   &:hover {
     color: var(--td-brand-color-active);
     text-decoration: underline;
+  }
+}
+
+/* ===== 手机档：工具条恒定单行 + 模型选择器改底部弹层（docs §3.3）=====
+   全部包裹在媒体查询内，桌面 1280+ 零影响。 */
+@media (max-width: 767px) {
+
+  /* 1) 取消换行与裁切式高度上限 */
+  .control-bar {
+    flex-wrap: nowrap;
+    max-height: none;
+    min-height: 36px;
+    gap: 6px;
+  }
+
+  .control-left {
+    flex: 1 1 auto;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    gap: 6px;
+  }
+
+  .control-right {
+    flex: 0 0 auto;
+  }
+
+  /* 2) 每个文本节点都有明确的宽度天花板 */
+  .agent-mode-btn {
+    flex: 0 1 auto;
+    min-width: 0;
+    padding: 0 6px;
+  }
+
+  .agent-mode-text {
+    max-width: 64px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin: 0 2px;
+  }
+
+  /* 3) 模型 chip 可收缩并真正触发 ellipsis */
+  .model-display {
+    flex: 0 1 auto;
+    min-width: 0;
+    margin-left: auto;
+  }
+
+  .model-selector-trigger {
+    min-width: 0;
+    max-width: 38vw;
+    overflow: hidden;
+  }
+
+  .model-selector-name {
+    min-width: 0;
+  }
+
+  /* 4) 图标按钮保持刚性，不参与收缩 */
+  .attachment-upload-btn,
+  .image-upload-btn,
+  .websearch-btn,
+  .kb-btn {
+    flex: 0 0 auto;
+  }
+
+  /* 5) 模型选择器：居中浮层 → 底部 Bottom Sheet */
+  .model-selector-overlay.is-mobile {
+    display: flex;
+    align-items: flex-end;
+    background: rgba(0, 0, 0, 0.32);
+    touch-action: auto;
+  }
+
+  .model-selector-dropdown.is-mobile {
+    position: static !important;
+    width: 100% !important;
+    max-height: 70dvh !important;
+    border-radius: 16px 16px 0 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding-bottom: var(--safe-bottom, env(safe-area-inset-bottom, 0px));
+    animation: modelSheetUp 0.2s ease-out;
+  }
+
+  .model-selector-dropdown.is-mobile .model-selector-content {
+    max-height: none;
+    padding-bottom: 12px;
+  }
+
+  .model-selector-dropdown.is-mobile .model-option-name {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    word-break: break-all;
+    line-height: 1.5;
+  }
+
+  .model-selector-dropdown.is-mobile .model-option {
+    padding: 10px 8px;
+    min-height: 44px;
+  }
+}
+
+@keyframes modelSheetUp {
+  from {
+    transform: translateY(100%);
+  }
+
+  to {
+    transform: translateY(0);
   }
 }
 </style>

@@ -336,6 +336,11 @@ func RegisterSystemAdminRoutes(
 		adminRoutes.POST("/revoke", handler.RevokeSystemAdmin)
 		adminRoutes.GET("/list", handler.ListSystemAdmins)
 		adminRoutes.POST("/users/reset-password", handler.ResetUserPassword)
+		// 用户管理：列表/总数、删除普通用户、限制上传/删除文件。
+		// 组级 g.SystemAdmin() 已生效，普通用户与 API Key 一律 403。
+		adminRoutes.GET("/users", handler.ListUsers)
+		adminRoutes.DELETE("/users/:id", handler.DeleteUser)
+		adminRoutes.PATCH("/users/:id/capabilities", handler.UpdateUserCapabilities)
 		adminRoutes.GET("/api-keys", handler.ListPlatformAPIKeys)
 		adminRoutes.POST("/api-keys", handler.CreatePlatformAPIKey)
 		adminRoutes.DELETE("/api-keys/:key_id", handler.DeletePlatformAPIKey)

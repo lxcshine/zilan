@@ -1,0 +1,81 @@
+/* 设置模块窄屏解约束（docs/移动端APP致命缺陷根因分析与优化方案.md §3.5 F5-2）
+ *
+ * 仅在 phone 档（<=767px）生效，桌面端零影响（G1）。
+ * 目标：把「375 - 48*2 - 28*2 = 223px 可用宽度」的死锁解开——
+ *   - 容器内边距收敛到 16px
+ *   - 表单行从「左右两列」改为「上下堆叠」
+ *   - 控件槽解除 min-width:280px（含内联样式）
+ */
+@media (max-width: 767px) {
+    .settings-content .content-wrapper {
+        max-width: 100%;
+        padding: 16px 16px calc(24px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+        box-sizing: border-box;
+    }
+
+    .settings-content .section {
+        padding: 16px 14px;
+    }
+
+    /* 表单行：标签在上、控件在下 */
+    .settings-content .setting-row,
+    .settings-content .setting-item {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+    }
+
+    /* 标签/说明解除 65% 宽度上限与右内边距 */
+    .settings-content .setting-info,
+    .settings-content .setting-label,
+    .settings-content .setting-info label {
+        max-width: 100% !important;
+        padding-right: 0 !important;
+        width: 100%;
+    }
+
+    /* 控件槽解除 280px 硬约束（含内联 style="min-width:280px"） */
+    .settings-content .setting-control {
+        flex-shrink: 1;
+        min-width: 0 !important;
+        width: 100%;
+        justify-content: flex-start;
+    }
+
+    /* TDesign 输入类控件全宽，避免横向溢出 */
+    .settings-content .t-input,
+    .settings-content .t-select,
+    .settings-content .t-textarea,
+    .settings-content .t-input-number,
+    .settings-content .t-select__wrap,
+    .settings-content .t-input__wrap {
+        width: 100% !important;
+        min-width: 0 !important;
+        box-sizing: border-box;
+    }
+
+    /* 表格类设置项允许横向滚动，避免撑破页面 */
+    .settings-content .t-table__content,
+    .settings-content .t-table {
+        max-width: 100%;
+    }
+
+    /* 宽表单里的多列网格在手机档改为单列 */
+    .settings-content .form-grid,
+    .settings-content .setting-grid,
+    .settings-content .stats-grid {
+        grid-template-columns: 1fr !important;
+    }
+
+    /* 手机档对话框/抽屉：限宽并允许内部滚动 */
+    .t-dialog {
+        width: calc(100vw - 24px) !important;
+        max-width: calc(100vw - 24px) !important;
+    }
+
+    .t-dialog__body {
+        max-height: 70dvh;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+    }
+}

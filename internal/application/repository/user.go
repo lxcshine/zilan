@@ -3,6 +3,8 @@ package repository
 import (
 	"context"
 	"errors"
+	"strings"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -17,6 +19,8 @@ var (
 	ErrCannotRevokeSelf   = errors.New("cannot revoke your own system admin privileges")
 	ErrLastSystemAdmin    = errors.New("cannot revoke the last remaining system administrator")
 	ErrUserNotSystemAdmin = errors.New("user is not a system administrator")
+	ErrCannotDeleteSelf   = errors.New("cannot delete your own account")
+	ErrCannotManageAdmin  = errors.New("cannot modify or delete a system administrator")
 )
 
 // userRepository implements user repository interface
@@ -207,6 +211,66 @@ func (r *userRepository) ListSystemAdmins(ctx context.Context, offset, limit int
 		return nil, 0, err
 	}
 	return users, total, nil
+}
+
+// ListAllUsers 列出全部用户（含系统管理员），带总数与普通用户数。
+//
+// 与 ListSystemAdmins 同构：先 Count 再分页，排序 created_at DESC, id ASC
+// 保证跨页稳定。keyword 非空时按用户名/邮箱模糊匹配（转义 % 与 _ 防注入通配）。
+// GORM 软删除自动附加 deleted_at IS NULL，已删除用户不会出现在列表里。
+func (r *userRepository) ListAllUsers(
+	ctx context.Context, keyword string, offset, limit int,
+) ([]*types.User, int64, int64, error) {
+	var users []*types.User
+	var total int64
+	var normalTotal int64
+
+	base := r.db.WithContext(ctx).Model(&types.User{})
+	if kw := strings.TrimSpace(keyword); kw != "" {
+		escaped := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(kw)
+		pattern := "%" + escaped + "%"
+		base = base.Where("username LIKE ? OR email LIKE ?", pattern, pattern)
+	}
+
+	if err := base.Count(&total).Error; err != nil {
+		return nil, 0, 0, err
+	}
+	if err := base.Session(&gorm.Session{}).Where("is_system_admin = ?", false).Count(&normalTotal).Error; err != nil {
+		return nil, 0, 0, err
+	}
+
+	query := base.Session(&gorm.Session{}).Order("created_at DESC, id ASC")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	if offset > 0 {
+		query = query.Offset(offset)
+	}
+	if err := query.Find(&users).Error; err != nil {
+		return nil, 0, 0, err
+	}
+	return users, total, normalTotal, nil
+}
+
+// UpdateUserFileCapabilities 只更新文件操作能力两列。
+// 用 UpdateColumns 而非 Save，避免把内存中的其它字段（可能已过期）写回数据库。
+func (r *userRepository) UpdateUserFileCapabilities(
+	ctx context.Context, userID string, canUpload, canDelete bool,
+) error {
+	res := r.db.WithContext(ctx).Model(&types.User{}).
+		Where("id = ?", userID).
+		UpdateColumns(map[string]interface{}{
+			"can_upload": canUpload,
+			"can_delete": canDelete,
+			"updated_at": time.Now(),
+		})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrUserNotFound
+	}
+	return nil
 }
 
 // RevokeSystemAdmin revokes system-admin privileges inside a transaction.

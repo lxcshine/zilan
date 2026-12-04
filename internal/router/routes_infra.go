@@ -167,6 +167,16 @@ func RegisterWebSearchRoutes(r *gin.RouterGroup, webSearchHandler *handler.WebSe
 	}
 }
 
+// RegisterWebReaderRoutes 注册"网页摘要"URL 阅读管线入口。
+// 交互式人类流程（与 /agent 工具审批同理）：JWT 会话 Viewer+ 可用，
+// 不向 API key 开放（默认拒绝）。
+func RegisterWebReaderRoutes(r *gin.RouterGroup, webReaderHandler *handler.WebReaderHandler, g *rbacGuards) {
+	webReader := r.Group("/web-reader")
+	{
+		webReader.POST("/summarize", g.Viewer(), webReaderHandler.Summarize)
+	}
+}
+
 // RegisterWebSearchProviderRoutes registers CRUD routes for web search
 // provider configurations.
 //

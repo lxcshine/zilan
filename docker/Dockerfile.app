@@ -51,7 +51,11 @@ RUN go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY cmd/download cmd/download
-RUN go run cmd/download/duckdb/duckdb.go
+# 复用上一步 go mod download 已填充的模块缓存。此前这里没有挂载，
+# 导致 duckdb-go-bindings 的 30MB 预编译静态库要从 goproxy 重新下载一次，
+# 而国内代理对这种大 zip 经常 connection reset → 构建在 4 分钟处直接失败。
+# 加上缓存挂载后命中已下载模块，不再重复下载；外加重试兜底。
+RUN --mount=type=cache,target=/go/pkg/mod bash -c 'for i in 1 2 3 4; do go run cmd/download/duckdb/duckdb.go && exit 0; echo "duckdb download attempt $i failed, retrying"; sleep 5; done; exit 1'
 # 扩展下载被跳过时该目录可能不存在，而后续 COPY --from=builder /root/.duckdb
 # 要求源路径必须存在，否则构建失败。这里兜底建目录。
 RUN mkdir -p /root/.duckdb
@@ -70,7 +74,12 @@ ENV GO_VERSION=${GO_VERSION_ARG}
 
 # Build the application with version info
 # make build-prod 已带 -tags sqlite_fts5，产物名由 Makefile 的 BINARY_NAME 决定（Zilan）
-RUN --mount=type=cache,target=/go/pkg/mod make build-prod
+# GOGC=20 + -p=1：本机物理内存仅 1.7G，Go 编译默认并行/低 GC 会把工作集顶到 3G 以上，
+# 触发 swap 抖动（/proc/pressure/io full>80%），编译两小时只推进 1 分钟 CPU。
+# 这里用激进 GC + 串行编译换取低内存占用（CPU 本来就大量空闲）。
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    GOGC=20 GOFLAGS=-p=1 make build-prod
 RUN --mount=type=cache,target=/go/pkg/mod cp -r /go/pkg/mod/github.com/yanyiwu/ /app/yanyiwu/
 
 # ============================================================================

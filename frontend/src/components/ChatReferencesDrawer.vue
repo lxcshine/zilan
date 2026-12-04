@@ -139,6 +139,7 @@ import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { useChatReferencesDrawer } from '@/composables/useChatReferencesDrawer'
+import { useBreakpoint } from '@/composables/useBreakpoint'
 import {
   buildReferenceSections,
   formatReferenceSnippet,
@@ -154,6 +155,7 @@ const props = defineProps<{
 const { t } = useI18n()
 const router = useRouter()
 const drawer = useChatReferencesDrawer()
+const { breakpoint } = useBreakpoint()
 
 const listElement = ref<HTMLElement | null>(null)
 const itemElements = new Map<string, HTMLElement>()
@@ -167,8 +169,11 @@ const highlight = computed(() => drawer?.highlight.value ?? null)
 
 const useOverlay = computed(() => {
   if (props.embeddedMode) return true
-  if (typeof window === 'undefined') return false
-  return window.innerWidth < (props.overlayBreakpoint ?? 960)
+  // <1024（平板竖屏 / 手机）一律 overlay；1024–1279 横屏若显式传了更小的
+  // overlayBreakpoint 仍可覆盖。桌面（>=1280）维持挤压式，与改动前一致。
+  if (breakpoint.value.device === 'phone' || breakpoint.value.device === 'tabletPortrait') return true
+  if (props.overlayBreakpoint != null) return window.innerWidth < props.overlayBreakpoint
+  return false
 })
 
 const sections = computed(() => buildReferenceSections(references.value))

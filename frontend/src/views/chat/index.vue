@@ -44,7 +44,7 @@
                             <div class="suggested-questions-title-row">
                                 <p class="suggested-questions-caption">
                                     <span class="suggested-questions-title">{{ t('chat.suggestedQuestions') }}</span>
-                                    <button type="button" class="suggested-questions-refresh"
+                                    <button v-if="!questionsHidden" type="button" class="suggested-questions-refresh"
                                         :disabled="suggestedQuestionsLoading"
                                         :title="t('chat.refreshSuggestedQuestions')"
                                         :aria-label="t('chat.refreshSuggestedQuestions')"
@@ -52,9 +52,16 @@
                                         <t-icon :name="suggestedQuestionsLoading ? 'loading' : 'refresh'"
                                             :class="{ 'sq-refresh-spin': suggestedQuestionsLoading }" />
                                     </button>
+                                    <!-- 小眼睛：用户自主隐藏/显示推荐问题，状态本地持久化 -->
+                                    <button type="button" class="suggested-questions-eye"
+                                        :title="questionsHidden ? t('chat.showSuggestedQuestions') : t('chat.hideSuggestedQuestions')"
+                                        :aria-label="questionsHidden ? t('chat.showSuggestedQuestions') : t('chat.hideSuggestedQuestions')"
+                                        :aria-pressed="questionsHidden" @click="toggleQuestionsHidden">
+                                        <t-icon :name="questionsHidden ? 'browse-off' : 'browse'" />
+                                    </button>
                                 </p>
                             </div>
-                            <div class="suggested-questions-grid">
+                            <div v-show="!questionsHidden" class="suggested-questions-grid">
                                 <div v-for="(item, index) in suggestedQuestions" :key="item.question"
                                     class="suggested-question-card"
                                     @click="handleSuggestedQuestionClick(item.question)">
@@ -277,6 +284,14 @@ const handleKBEditorSuccess = (kbId) => {
 // ===== 推荐问题 =====
 const suggestedQuestions = ref([]);
 const suggestedQuestionsLoading = ref(false);
+
+// 推荐问题显隐（用户自主控制，跨页面共享，持久化到本地）
+const SQ_HIDDEN_KEY = 'zilan_suggested_questions_hidden';
+const questionsHidden = ref(localStorage.getItem(SQ_HIDDEN_KEY) === 'true');
+const toggleQuestionsHidden = () => {
+    questionsHidden.value = !questionsHidden.value;
+    localStorage.setItem(SQ_HIDDEN_KEY, String(questionsHidden.value));
+};
 let suggestedQuestionsFetchId = 0; // 用于取消过时的请求
 let suggestedDebounceTimer = null;
 let pendingSuggestionAttribution = null;
@@ -1042,8 +1057,21 @@ onBeforeRouteUpdate((to, from, next) => {
     }
 
     @media (max-width: 1279px) {
+
+        /* 平板/手机档：二级列表栏已转为抽屉，不再占据横向空间。
+           原 calc(100vw - 292px) 会在 1024–1279 留出无效空白，
+           且 min-width:400px 会在 <724px 视口撑出横向滚动条（docs §5.1）。 */
+        &,
         &:not(.is-sidebar-collapsed) {
-            max-width: calc(100vw - 292px);
+            max-width: 100%;
+            min-width: 0;
+        }
+    }
+
+    /* 手机档：收紧左右留白，把宽度让给消息内容 */
+    @media (max-width: 767px) {
+        &:not(.is-embedded) {
+            padding: 0 12px 12px;
         }
     }
 

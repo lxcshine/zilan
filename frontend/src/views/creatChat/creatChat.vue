@@ -24,7 +24,8 @@
             </div>
 
             <!-- 底部快捷入口 -->
-            <QuickActions @files="onQuickFiles" @prefill="onQuickPrefill" @create-kb="uiStore.openCreateKB('document')" />
+            <QuickActions @files="onQuickFiles" @prefill="onQuickPrefill" @create-kb="uiStore.openCreateKB('document')"
+                @web-summary="onWebSummary" />
 
             <!-- 推荐问题 -->
             <div ref="sqContainerRef" class="suggested-questions-container">
@@ -45,15 +46,22 @@
                         <div class="suggested-questions-title-row">
                             <p class="suggested-questions-caption">
                                 <span class="suggested-questions-title">{{ $t('chat.suggestedQuestions') }}</span>
-                                <button type="button" class="suggested-questions-refresh" :disabled="sqLoading"
-                                    :title="$t('chat.refreshSuggestedQuestions')"
+                                <button v-if="!questionsHidden" type="button" class="suggested-questions-refresh"
+                                    :disabled="sqLoading" :title="$t('chat.refreshSuggestedQuestions')"
                                     :aria-label="$t('chat.refreshSuggestedQuestions')" @click="fetchSuggestedQuestions">
                                     <t-icon :name="sqLoading ? 'loading' : 'refresh'"
                                         :class="{ 'sq-refresh-spin': sqLoading }" />
                                 </button>
+                                <!-- 小眼睛：用户自主隐藏/显示推荐问题，状态本地持久化 -->
+                                <button type="button" class="suggested-questions-eye"
+                                    :title="questionsHidden ? $t('chat.showSuggestedQuestions') : $t('chat.hideSuggestedQuestions')"
+                                    :aria-label="questionsHidden ? $t('chat.showSuggestedQuestions') : $t('chat.hideSuggestedQuestions')"
+                                    :aria-pressed="questionsHidden" @click="toggleQuestionsHidden">
+                                    <t-icon :name="questionsHidden ? 'browse-off' : 'browse'" />
+                                </button>
                             </p>
                         </div>
-                        <div class="suggested-questions-grid">
+                        <div v-show="!questionsHidden" class="suggested-questions-grid">
                             <div v-for="(item, index) in suggestedQuestions" :key="item.question"
                                 class="suggested-question-card" :class="{ 'sq-card-visible': sqCardsRevealed }"
                                 :style="{ transitionDelay: sqCardsRevealed ? `${index * 50}ms` : '0ms' }"
@@ -74,13 +82,19 @@
     <KnowledgeBaseEditorModal :visible="uiStore.showKBEditorModal" :mode="uiStore.kbEditorMode"
         :kb-id="uiStore.currentKBId || undefined" :initial-type="uiStore.kbEditorType"
         @update:visible="(val) => val ? null : uiStore.closeKBEditor()" @success="handleKBEditorSuccess" />
+
+    <!-- 网页摘要：URL 输入弹窗 → 直调后端阅读管线 → 跳转摘要所在会话 -->
+    <WebSummaryDialog v-model:visible="webSummaryVisible" :loading="webSummaryLoading"
+        @submit="handleWebSummarySubmit" />
 </template>
 <script setup lang="ts">
 import { ref, watch, onMounted, nextTick, computed } from 'vue';
 import ContextualGuide from '@/components/ContextualGuide.vue';
 import InputField from '@/components/Input-field.vue';
 import QuickActions from '@/components/chat/QuickActions.vue';
+import WebSummaryDialog from '@/components/chat/WebSummaryDialog.vue';
 import { createSessions } from "@/api/chat/index";
+import { summarizeWebPage } from "@/api/web-reader";
 import { getSuggestedQuestions } from "@/api/agent/index";
 import type { SuggestedQuestion } from "@/api/agent/index";
 import { useMenuStore } from '@/stores/menu';
@@ -113,9 +127,71 @@ const onQuickPrefill = (text: string) => {
     inputFieldRef.value?.setQuery(text);
 };
 
+// ===== 网页摘要（URL 阅读管线）=====
+const webSummaryVisible = ref(false);
+const webSummaryLoading = ref(false);
+
+const onWebSummary = () => {
+    webSummaryVisible.value = true;
+};
+
+// 提交后：创建会话 → 直调后端抓取+摘要接口（后端把正文入会话临时知识库并持久化问答消息）
+// → 跳转到该会话展示摘要。不设 firstQuery，避免聊天页自动重发问题。
+const handleWebSummarySubmit = async ({ url, focus }: { url: string; focus: string }) => {
+    if (webSummaryLoading.value) return;
+    webSummaryLoading.value = true;
+    try {
+        const sessionData: any = {
+            agent_config: {
+                enabled: true,
+                max_iterations: settingsStore.agentConfig.maxIterations,
+                temperature: settingsStore.agentConfig.temperature,
+                knowledge_bases: settingsStore.settings.selectedKnowledgeBases || [],
+                knowledge_ids: settingsStore.settings.selectedFiles || [],
+                allowed_tools: settingsStore.agentConfig.allowedTools
+            }
+        };
+        const res = await createSessions(sessionData);
+        const sessionId = res.data?.id;
+        if (!sessionId) {
+            MessagePlugin.error(t('createChat.messages.createFailed'));
+            return;
+        }
+
+        await summarizeWebPage({ url, session_id: sessionId, focus: focus || undefined });
+
+        const now = new Date().toISOString();
+        usemenuStore.updataMenuChildren({
+            title: t('quickActions.webSummary'),
+            path: `chat/${sessionId}`,
+            id: sessionId,
+            isMore: false,
+            isNoTitle: true,
+            created_at: now,
+            updated_at: now
+        });
+        usemenuStore.changeIsFirstSession(false);
+        webSummaryVisible.value = false;
+        router.push(`/platform/chat/${sessionId}`);
+    } catch (err: any) {
+        console.error('[WebSummary] Failed:', err);
+        MessagePlugin.error(err?.message || t('quickActions.webSummaryFailed'));
+    } finally {
+        webSummaryLoading.value = false;
+    }
+};
+
 // ===== 推荐问题 =====
 const suggestedQuestions = ref<SuggestedQuestion[]>([]);
 const sqLoading = ref(true);
+
+// 推荐问题显隐（用户自主控制，跨页面共享，持久化到本地）
+const SQ_HIDDEN_KEY = 'zilan_suggested_questions_hidden';
+const questionsHidden = ref(localStorage.getItem(SQ_HIDDEN_KEY) === 'true');
+const toggleQuestionsHidden = () => {
+    questionsHidden.value = !questionsHidden.value;
+    localStorage.setItem(SQ_HIDDEN_KEY, String(questionsHidden.value));
+};
 const sqCardsRevealed = ref(false);
 const sqRenderKey = ref(0);
 const sqContainerRef = ref<HTMLElement | null>(null);
@@ -410,6 +486,52 @@ const handleKBEditorSuccess = (kbId: string) => {
 
     &.sq-card-visible:active {
         transform: scale(0.98);
+    }
+}
+
+/* ===== 移动/平板档首屏（docs/移动端与平板适配方案.md §5.5）=====
+   1) H11：flex 居中 + overflow-y:auto 在内容超高时会裁掉顶部且滚不到，改顶部对齐；
+   2) 手机竖屏空间紧，收紧间距并归零 -6vh 上移；
+   3) H13：推荐问题卡片在窄屏改为整行多行展示，避免省略号截断问题文本。 */
+@media (max-width: 1279px) {
+    .dialogue-wrap {
+        align-items: flex-start;
+    }
+
+    .dialogue-answers {
+        margin-top: 0;
+        gap: 16px;
+        max-width: 100%;
+        padding: 32px 16px 16px;
+    }
+}
+
+@media (max-width: 767px) {
+    .dialogue-answers {
+        gap: 14px;
+        padding: 24px 16px 8px;
+    }
+
+    .hero-brand {
+        flex-wrap: wrap;
+        justify-content: center;
+    }
+
+    .hero-brand .hero-brand__word {
+        font-size: 21px;
+    }
+
+    .suggested-question-card {
+        width: 100% !important;
+        justify-content: flex-start;
+        padding: 12px 14px;
+    }
+
+    .suggested-question-text {
+        white-space: normal;
+        text-overflow: clip;
+        overflow: visible;
+        text-align: left;
     }
 }
 </style>

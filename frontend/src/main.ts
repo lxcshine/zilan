@@ -7,6 +7,10 @@ import TDesign from "tdesign-vue-next";
 // 引入组件库的少量全局样式变量
 import "tdesign-vue-next/dist/tdesign.css";
 import "@/assets/theme/theme.css";
+// 移动端 / 平板端全局基线（断点内生效，桌面零影响）
+import "@/assets/theme/responsive.less";
+// 设置模块窄屏解约束（仅在 phone 媒体查询内生效，桌面零影响）
+import "@/assets/theme/responsive-settings.less";
 import "@/assets/dropdown-menu.less";
 import "@/components/css/chat-hljs-dark.less";
 // vue-virtual-scroller ships its own tiny stylesheet — required for
@@ -18,12 +22,18 @@ import { initTheme } from "@/composables/useTheme";
 import { initFont } from "@/composables/useFont";
 import { installTDesignIconOfflineGuard } from "@/utils/tdesign-icon-offline";
 import { installAutofillGuard } from "@/utils/disable-autofill";
+import { initVisualViewportTracking } from "@/composables/useVisualViewport";
+import { installAndroidBack } from "@/composables/useAndroidBack";
 
 // 必须在 Vue 组件挂载之前执行，避免 tdesign-icons 运行时请求 tdesign.gtimg.com
 installTDesignIconOfflineGuard();
 
 initTheme();
 initFont();
+// 移动端虚拟键盘高度 → --kb-height（桌面端值恒为 0，无副作用）
+initVisualViewportTracking();
+// Android 返回键 / 边缘手势返回（Web 端 isNativeApp 守卫，自动跳过）
+installAndroidBack(router);
 
 const app = createApp(App);
 

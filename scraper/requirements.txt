@@ -1,0 +1,27 @@
+# 核心抓取框架 Scrapling。
+# 实测：清华源只镜像到 scrapling 0.2.99（低于 0.5.2，解析类/抓取 API 不符），
+# 官方 PyPI 虽有 0.5.2，但按任务预案改用本地源码路径安装（相对本文件所在目录）。
+# 注：pip 对"本地路径[extras]"写法支持不佳，故这里装本体，extras 依赖在下方显式列出。
+../Scrapling-main
+
+# --- scrapling[fetchers] 的依赖（静态抓取链路 import 链也需要 patchright/browserforge 等） ---
+curl_cffi>=0.17.0
+click>=8.3.0
+playwright>=1.64.1
+patchright>=1.64.4
+browserforge>=1.2.4
+apify-fingerprint-datapoints>=0.16.0
+msgspec>=0.23.0
+anyio>=4.14.0
+protego>=0.7.0
+
+# --- scrapling[rag] 的依赖：HTML -> Markdown 转换（Response.markdown 依赖） ---
+markdownify>=1.2.4
+
+# 正文抽取主路径
+readability-lxml>=0.8.1
+# Web 框架与 ASGI 服务器
+fastapi>=0.115.0
+uvicorn>=0.30.0
+# HTML 解析
+lxml>=6.2.0

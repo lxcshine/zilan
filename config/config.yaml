@@ -120,6 +120,13 @@ extract:
       Please randomly generate a text with freely chosen content, with a word count between [50-200].
 
 
+# 网页阅读（网页摘要）管线：Scrapling 抓取微服务地址与鉴权 token。
+# 留空/未设置环境变量时自动回退到 Go 本地抓取（能力较弱）。
+web_reader:
+  scraper_url: ${SCRAPER_SERVICE_URL}
+  scraper_token: ${SCRAPER_SERVICE_TOKEN}
+  timeout: 90
+
 # Tenant configuration
 tenant:
   # Enable cross-tenant access (can be enabled for intranet environments)

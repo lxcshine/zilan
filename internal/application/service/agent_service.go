@@ -14,6 +14,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/attachment"
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/event"
+	infra_web_scraper "github.com/Tencent/WeKnora/internal/infrastructure/web_scraper"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/mcp"
 	"github.com/Tencent/WeKnora/internal/models/chat"
@@ -640,7 +641,13 @@ func (s *agentService) registerTools(
 			logger.Infof(ctx, "Registered web_search tool for session: %s, maxResults: %d, providerID: %s", sessionID, config.WebSearchMaxResults, config.WebSearchProviderID)
 
 		case tools.ToolWebFetch:
-			toolToRegister = tools.NewWebFetchTool(chatModel)
+			scraperURL, scraperToken, scraperTimeout := "", "", 0
+			if s.cfg != nil && s.cfg.WebReader != nil {
+				scraperURL = s.cfg.WebReader.ScraperURL
+				scraperToken = s.cfg.WebReader.ScraperToken
+				scraperTimeout = s.cfg.WebReader.Timeout
+			}
+			toolToRegister = tools.NewWebFetchTool(chatModel, infra_web_scraper.NewClientFromSettings(scraperURL, scraperToken, scraperTimeout))
 			logger.Infof(ctx, "Registered web_fetch tool for session: %s", sessionID)
 
 		case tools.ToolDataAnalysis:

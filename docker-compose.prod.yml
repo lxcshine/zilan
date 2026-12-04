@@ -54,15 +54,19 @@ services:
     image: nginx:1.30.3-alpine
     container_name: zilan-edge
     ports:
-      # 宿主机 8080 → 容器 80（应用入口）。宿主机 80 给落地首页（见下）。
+      # 宿主机 8080 → 容器 80（应用入口，IP 直连历史入口，保持不变）。
       - "${EDGE_HTTP_PORT:-8080}:80"
-      # 落地首页：宿主机 80 → 容器 8081（nginx 静态单文件，见 docker/nginx/nginx.conf）
+      # 宿主机 80 → 容器 8081。该端口按 server_name 分流：
+      #   zhilan.icu / www.zhilan.icu → 应用（域名访问，不带端口号）
+      #   其它 Host（含公网 IP 直连）  → 落地首页（保持原状）
       - "${LANDING_HTTP_PORT:-80}:8081"
       # 正向代理：仅放行私网来源（见 docker/nginx/nginx.conf 的 allow 列表）。
       # 不需要时把下面一行注释掉，公网就完全无法访问 3128。
       - "${EDGE_PROXY_PORT:-3128}:3128"
     volumes:
       - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      # 应用路由共享 include：IP:8080 入口与域名入口复用同一份 location
+      - ./docker/nginx/app_locations.conf:/etc/nginx/app_locations.conf:ro
       - ./landing:/usr/share/landing:ro
       - nginx-logs:/var/log/nginx
       # 接入 HTTPS 后挂载证书目录：
@@ -184,6 +188,11 @@ services:
       - MINIO_BUCKET_NAME=${MINIO_BUCKET_NAME:-zilan}
       - MINIO_USE_SSL=false
 
+      # ---------- 网页摘要 / 网页抓取（Scrapling 抓取微服务）----------
+      # 置空则网页摘要与 web_fetch 工具自动回退到 Go 本地 readability 抓取
+      - SCRAPER_SERVICE_URL=${SCRAPER_SERVICE_URL:-http://scraper:8000}
+      - SCRAPER_SERVICE_TOKEN=${SCRAPER_SERVICE_TOKEN:-}
+
       # ---------- 解析服务 ----------
       - DOCREADER_ADDR=docreader:50051
       - DOCREADER_TRANSPORT=grpc
@@ -301,6 +310,30 @@ services:
         condition: service_healthy
       docreader:
         condition: service_healthy
+
+  # ========================================================================
+  # 网页抓取微服务（借鉴 Scrapling）
+  # curl_cffi TLS 指纹伪装抓取 + readability 正文抽取 + HTML→Markdown 去噪。
+  # 供 app 的「网页摘要」(WebReader) 与 web_fetch 会话工具调用；仅内网可见，
+  # 不映射宿主机端口。构建上下文为仓库根（Dockerfile 需 COPY Scrapling-main）。
+  # ========================================================================
+  scraper:
+    image: wechatopenai/weknora-scraper:${WEKNORA_VERSION:-latest}
+    build:
+      context: .
+      dockerfile: scraper/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+    container_name: zilan-scraper
+    expose:
+      - "8000"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      # 服务间鉴权令牌，须与 app 的 SCRAPER_SERVICE_TOKEN 一致（留空则不校验）
+      - SCRAPER_TOKEN=${SCRAPER_SERVICE_TOKEN:-}
+    networks:
+      - zilan
+    restart: unless-stopped
 
   # ========================================================================
   # 解析服务

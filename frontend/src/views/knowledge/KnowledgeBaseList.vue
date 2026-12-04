@@ -2808,7 +2808,14 @@ const handleUploadFinishedEvent = (event: Event) => {
   }
 }
 
-// 响应式布局
+// 响应式布局（docs/移动端与平板适配方案.md §6.1）
+// 平板竖屏（768–899）用两列，手机（<768）单列；≥900 沿用原有五档栅格。
+@media (min-width: 768px) and (max-width: 899px) {
+  .kb-card-wrap {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
 @media (min-width: 900px) {
   .kb-card-wrap {
     grid-template-columns: repeat(2, 1fr);

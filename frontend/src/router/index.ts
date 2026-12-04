@@ -23,8 +23,8 @@ function isLiteSpaDefaultEntry(to: RouteLocationNormalized) {
   return (
     to.path === '/' ||
     to.path === '/platform' ||
-    to.path === '/platform/knowledge-bases' ||
-    to.name === 'knowledgeBaseList'
+    to.path === '/platform/creatChat' ||
+    to.name === 'globalCreatChat'
   )
 }
 
@@ -43,7 +43,8 @@ const router = createRouter({
   routes: [
     {
       path: "/",
-      redirect: "/platform/knowledge-bases",
+      // 登录后默认落地新对话页（用户偏好：进入即开始提问，而非知识库列表）
+      redirect: "/platform/creatChat",
     },
     {
       path: "/login",
@@ -353,7 +354,7 @@ router.beforeEach(async (to, from, next) => {
       }
     }
     if (authStore.hasValidTenant) {
-      next('/platform/knowledge-bases')
+      next('/platform/creatChat')
     } else {
       next()
     }
@@ -364,7 +365,7 @@ router.beforeEach(async (to, from, next) => {
   if (to.meta.requiresAuth === false || to.meta.requiresInit === false) {
     // 如果已登录用户访问登录页面，重定向到知识库列表页面
     if (to.path === '/login' && authStore.isLoggedIn) {
-      next(authStore.hasValidTenant ? '/platform/knowledge-bases' : '/onboarding/workspace')
+      next(authStore.hasValidTenant ? '/platform/creatChat' : '/onboarding/workspace')
       return
     }
     next()
@@ -416,7 +417,7 @@ router.beforeEach(async (to, from, next) => {
   // the bounce. This is UI-only; the server enforces the real check.
   if (to.meta.requiresSystemAdmin === true) {
     if (!authStore.isSystemAdmin) {
-      next('/platform/knowledge-bases')
+      next('/platform/creatChat')
       return
     }
   }

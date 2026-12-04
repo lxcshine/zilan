@@ -86,6 +86,16 @@ type UserService interface {
 	// preferences blob (PATCH semantics: only keys present in `patch`
 	// overwrite existing values). Returns the updated, persisted prefs.
 	UpdateUserPreferences(ctx context.Context, userID string, patch types.UserPreferences) (types.UserPreferences, error)
+	// ListAllUsersForAdmin 列出全部用户（含系统管理员标记与文件能力开关），
+	// 返回分页数据 + 总数 + 普通用户数，供「用户管理」页面使用。
+	// keyword 为空则不过滤；仅 SystemAdmin 调用方可达。
+	ListAllUsersForAdmin(ctx context.Context, keyword string, offset, limit int) ([]*types.User, int64, int64, error)
+	// DeleteUserByAdmin 由系统管理员删除普通用户。拒绝删除系统管理员与自己，
+	// 并清理该用户的登录令牌，避免残留会话继续可用。
+	DeleteUserByAdmin(ctx context.Context, userID, actorID string) error
+	// SetUserFileCapabilities 设置普通用户的上传/删除文件能力。
+	// 对系统管理员调用返回错误（管理员不受此限制，避免自锁）。
+	SetUserFileCapabilities(ctx context.Context, userID string, canUpload, canDelete bool) (*types.User, error)
 }
 
 // UserRepository defines the user repository interface
@@ -122,6 +132,12 @@ type UserRepository interface {
 	RevokeSystemAdmin(ctx context.Context, userID, actorID string) (*types.User, error)
 	// SearchUsers searches users by username or email
 	SearchUsers(ctx context.Context, query string, limit int) ([]*types.User, error)
+	// ListAllUsers 列出全部用户（含管理员），返回分页数据 + 总数 + 普通用户数。
+	// keyword 非空时按用户名/邮箱模糊匹配。供系统管理员的「用户管理」使用。
+	ListAllUsers(ctx context.Context, keyword string, offset, limit int) ([]*types.User, int64, int64, error)
+	// UpdateUserFileCapabilities 只更新 can_upload / can_delete 两列，
+	// 不触碰其它字段，避免与并发的资料更新互相覆盖。
+	UpdateUserFileCapabilities(ctx context.Context, userID string, canUpload, canDelete bool) error
 }
 
 // AuthTokenRepository defines the auth token repository interface

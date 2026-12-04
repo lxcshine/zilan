@@ -3,7 +3,10 @@
 <head>
     <title>知澜 Zilan</title>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, minimal-ui">
+    <!-- viewport-fit=cover 配合 env(safe-area-inset-*) 处理刘海屏与底部手势条；
+         interactive-widget=resizes-content 让 Android Chrome 键盘弹出时收缩布局视口 -->
+    <meta name="viewport"
+        content="width=device-width, initial-scale=1, minimal-ui, viewport-fit=cover, interactive-widget=resizes-content">
     <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
     <meta name="renderer" content="webkit">
     <meta name="mobile-web-app-capable" content="yes">
@@ -49,7 +52,7 @@
     var saved = sessionStorage.getItem('zilan_lite_last_path');
     if (!saved || saved.indexOf('/platform/') !== 0 || saved.indexOf('/platform/organizations') === 0) return;
     var path = window.location.pathname;
-    if (path !== '/' && path !== '/platform' && path !== '/platform/knowledge-bases') return;
+    if (path !== '/' && path !== '/platform' && path !== '/platform/creatChat') return;
     var target = saved.indexOf('#') >= 0 ? saved.slice(0, saved.indexOf('#')) : saved;
     if (!target) return;
     var current = window.location.pathname + window.location.search;

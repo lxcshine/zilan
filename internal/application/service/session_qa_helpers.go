@@ -33,6 +33,7 @@ func (s *sessionService) resolveKnowledgeBases(
 			hasExplicitMention, customAgent.Config.RetrieveKBOnlyWhenMentioned, customAgent.Config.KBSelectionMode)
 	}
 
+	retrievalDisabled := false
 	if hasExplicitMention {
 		logger.Infof(ctx, "Using request-specified targets: kbs=%v, docs=%v", kbIDs, knowledgeIDs)
 		// When using a shared agent, restrict @mentions to the agent's allowed KB scope
@@ -44,6 +45,7 @@ func (s *sessionService) resolveKnowledgeBases(
 	} else if customAgent != nil && customAgent.Config.RetrieveKBOnlyWhenMentioned {
 		kbIDs = nil
 		knowledgeIDs = nil
+		retrievalDisabled = true
 		logger.Infof(ctx, "RetrieveKBOnlyWhenMentioned is enabled and no @ mention found, KB retrieval disabled for this request")
 	} else if customAgent != nil {
 		kbIDs = s.resolveKnowledgeBasesFromAgent(ctx, customAgent, req.Session.TenantID)
@@ -56,7 +58,33 @@ func (s *sessionService) resolveKnowledgeBases(
 	if err != nil {
 		return nil, nil, err
 	}
+	if !retrievalDisabled {
+		kbIDs = s.appendSessionTempKB(ctx, req, kbIDs)
+	}
 	return kbIDs, knowledgeIDs, nil
+}
+
+// appendSessionTempKB 把会话临时知识库（web_search 压缩结果 / web_reader 网页正文，
+// 存于 tempkb:{sessionID} 状态）自动纳入检索范围，使后续追问能引用已抓取的网页内容。
+// KB 受限 API key 调用方跳过，避免越过其 allow-list。
+func (s *sessionService) appendSessionTempKB(ctx context.Context, req *types.QARequest, kbIDs []string) []string {
+	if req.Session == nil || s.webSearchStateRepo == nil {
+		return kbIDs
+	}
+	if scope, ok := types.TenantAPIKeyScopeFromContext(ctx); ok && scope.IsKnowledgeBaseRestricted() {
+		return kbIDs
+	}
+	tempKBID, _, _ := s.webSearchStateRepo.GetWebSearchTempKBState(ctx, req.Session.ID)
+	if strings.TrimSpace(tempKBID) == "" {
+		return kbIDs
+	}
+	for _, id := range kbIDs {
+		if id == tempKBID {
+			return kbIDs
+		}
+	}
+	logger.Infof(ctx, "KB resolution: appending session temp KB %s for follow-up retrieval", tempKBID)
+	return append(kbIDs, tempKBID)
 }
 
 func (s *sessionService) restrictTagScopesToAgentScope(

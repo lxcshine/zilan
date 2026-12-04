@@ -1,16 +1,31 @@
 <template>
-    <div class="main" ref="dropzone">
-        <!-- 三栏布局（PRD ui-layout-visual-redesign §3）：一级 Rail + 二级列表栏 + 主画布 -->
-        <AppRail />
-        <ListPanel />
+    <div class="main" ref="dropzone" :class="{ 'is-phone': isMobile }">
+        <!-- 三栏布局（PRD ui-layout-visual-redesign §3）：一级 Rail + 二级列表栏 + 主画布
+             移动/平板档（docs/移动端与平板适配方案.md §4）：列表栏转抽屉，phone 档 Rail 转底部 TabBar -->
+        <AppRail v-if="showRail" />
+        <ListPanel v-if="showInlineList" />
         <div v-if="isRouterAlive" class="platform-route-outlet">
+            <MobileTopBar v-if="!isDesktop" :show-list="!showInlineList" @open-list="openListDrawer">
+                <!-- phone 档 Rail 被底部 TabBar 取代，账号/退出登录入口移到这里 -->
+                <template v-if="isMobile" #actions>
+                    <UserMenu compact />
+                </template>
+            </MobileTopBar>
             <RouterView />
         </div>
+        <MobileTabBar v-if="isMobile" />
+        <!-- 移动/平板档的二级列表抽屉：复用 ListPanel 本体，换容器不换内容 -->
+        <t-drawer v-model:visible="listDrawerVisible" placement="left" size="300px" :header="listDrawerTitle"
+            :footer="false" attach="body" class="mobile-list-drawer">
+            <ListPanel disable-collapse />
+        </t-drawer>
         <div class="upload-mask" v-show="ismask">
             <UploadMask></UploadMask>
         </div>
-        <!-- 全局设置模态框，供所有 platform 子路由使用 -->
-        <Settings />
+        <!-- 全局设置模态框，供所有 platform 子路由使用。
+             /platform/settings 自身已由路由渲染一个实例，此处不再重复挂载，
+             避免两层遮罩 + 两套监听（docs/移动端APP致命缺陷根因分析与优化方案.md §3.1）。 -->
+        <Settings v-if="route.path !== '/platform/settings'" />
         <!-- 全局命令面板 (⌘K)，随 platform 路由存活 -->
         <GlobalCommandPalette />
         <!-- 全局右上角"待处理邀请"铃铛。固定定位，z-index 低于抽屉，业务页面
@@ -23,7 +38,11 @@
 <script setup lang="ts">
 import AppRail from '@/components/layout/AppRail.vue'
 import ListPanel from '@/components/layout/ListPanel.vue'
-import { ref, onMounted, onUnmounted, nextTick, provide, watch } from 'vue';
+import MobileTabBar from '@/components/layout/MobileTabBar.vue'
+import MobileTopBar from '@/components/layout/MobileTopBar.vue'
+import UserMenu from '@/components/UserMenu.vue'
+import { useBreakpoint } from '@/composables/useBreakpoint'
+import { ref, computed, onMounted, onUnmounted, nextTick, provide, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router'
 import UploadMask from '@/components/upload-mask.vue'
 import Settings from '@/views/settings/Settings.vue'
@@ -52,6 +71,31 @@ const reloadApp = () => {
 }
 provide('app:reload', reloadApp)
 
+// ===== 响应式外壳（docs/移动端与平板适配方案.md §4）=====
+const { isMobile, isDesktop } = useBreakpoint()
+// desktop 保留左侧 Rail 与常驻列表栏；tablet 保留 Rail 但列表转抽屉；phone 用底部 TabBar
+const showRail = computed(() => !isMobile.value)
+const showInlineList = computed(() => isDesktop.value)
+
+const listDrawerVisible = ref(false)
+const openListDrawer = () => {
+    listDrawerVisible.value = true
+}
+
+const DRAWER_TITLES: Record<string, string> = {
+    chat: 'panel.historySessions',
+    knowledge: 'rail.knowledgeBases',
+    documents: 'rail.documents',
+    agents: 'rail.agents',
+    memory: 'rail.memory',
+}
+const listDrawerTitle = computed(() => t(DRAWER_TITLES[useUIStore().activeMode] || 'rail.chat'))
+
+// 抽屉内选中条目（路由变化）后自动关闭
+watch(() => route.fullPath, () => {
+    listDrawerVisible.value = false
+})
+
 // 仅在 Wails 桌面端运行时拦截 Cmd/Ctrl+R：
 // 桌面端没有浏览器地址栏，整页重载会白屏，所以用前端软刷新替代。
 // 浏览器（含 Web 版 / 非 Lite 部署）里不拦截，交给浏览器做真正的整页刷新，
@@ -70,6 +114,8 @@ const handleGlobalKeyDown = (e: KeyboardEvent) => {
 // ⌘/Ctrl + B：折叠/展开二级列表栏（PRD ui-layout-visual-redesign §3.3）。
 // 在输入控件内也不拦截（Ctrl+B 浏览器无默认行为，安全）。
 const handleToggleListbarKey = (e: KeyboardEvent) => {
+    // 仅 desktop 保留 Ctrl+B 折叠（docs §4.3）；移动/平板档列表栏为抽屉，无折叠概念
+    if (!isDesktop.value) return
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault()
         useUIStore().toggleSidebar()
@@ -276,6 +322,37 @@ onUnmounted(() => {
     min-height: 0;
     /* 统一整页背景，让左侧菜单与右侧内容区视觉连贯 */
     background: var(--td-bg-color-container);
+}
+
+/* ===== 响应式外壳（docs/移动端与平板适配方案.md §4；仅 <1280 命中，桌面零影响）===== */
+@media (max-width: 767px) {
+
+    /* 解除 H0：原 min-width:600px 会让 375/393 手机整页横向溢出 */
+    .main {
+        min-width: 0;
+    }
+
+    /* 为 fixed 底部 TabBar 让位，避免遮挡页面底部内容 */
+    .platform-route-outlet {
+        padding-bottom: calc(56px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+    }
+}
+
+/* 抽屉内的二级列表：占满抽屉宽度，复用抽屉自带标题与关闭按钮 */
+@media (max-width: 1279px) {
+    .t-drawer .list-panel {
+        width: 100%;
+        min-width: 0;
+        border-right: none;
+    }
+
+    .t-drawer .list-panel__header {
+        display: none;
+    }
+
+    .t-drawer .list-panel__body {
+        padding-bottom: var(--safe-bottom, env(safe-area-inset-bottom, 0px));
+    }
 }
 
 /* 右侧路由区：占满剩余宽度与整列高度，并把 min-height:0 传给子页面以便内部 flex 滚动 */
